@@ -1133,7 +1133,7 @@ function CaseAtAGlance({dossier,onSeeAll,onOpenAllegations,onRefreshOverview,ref
     {upcoming.length>0&&<div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",marginBottom:14,fontSize:12}}>
       <span style={{fontFamily:"'Poppins', sans-serif",fontWeight:700,fontSize:12,color:YELLOW,letterSpacing:1,textTransform:"uppercase"}}>Next deadlines</span>
       {upcoming.map(d=>{const due=dueLabel(daysUntil(d.date));return <span key={d.id} style={{background:"#001e3d",border:`1px solid ${d.checked?BORDER:YELLOW+"60"}`,borderRadius:20,padding:"3px 10px",color:LIGHT}}>{fmtIso(d.date)}{due&&<span style={{color:due.c,fontWeight:600}}> ({due.t})</span>} · {d.action.length>40?d.action.slice(0,40)+"…":d.action}{!d.checked&&<span style={{color:YELLOW}}> · unchecked</span>}</span>;})}
-      <button onClick={onSeeAll} style={linkBtn}>All deadlines →</button>
+      <button onClick={()=>onSeeAll("sec-deadlines")} style={linkBtn}>All deadlines →</button>
     </div>}
     {dossier.allegations?.items?.length>0&&<div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",marginBottom:14,fontSize:12,color:LIGHT}}>
       <span style={{fontFamily:"'Poppins', sans-serif",fontWeight:700,fontSize:12,color:YELLOW,letterSpacing:1,textTransform:"uppercase"}}>Central allegations</span>
@@ -1141,8 +1141,8 @@ function CaseAtAGlance({dossier,onSeeAll,onOpenAllegations,onRefreshOverview,ref
       {onOpenAllegations&&<button onClick={onOpenAllegations} style={linkBtn}>Open →</button>}
     </div>}
     <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit, minmax(260px, 1fr))",gap:12,marginBottom:14}}>
-      <GlanceList title="Next steps" items={toItems(dossier.next_steps)} emptyText="Next steps will appear as you add evidence." onSeeAll={onSeeAll}/>
-      <GlanceList title="Key questions" items={toItems(dossier.key_questions)} emptyText="Key questions will appear as you add evidence." onSeeAll={onSeeAll}/>
+      <GlanceList title="Next steps" items={toItems(dossier.next_steps)} emptyText="Next steps will appear as you add evidence." onSeeAll={()=>onSeeAll("sec-nextsteps")}/>
+      <GlanceList title="Key questions" items={toItems(dossier.key_questions)} emptyText="Key questions will appear as you add evidence." onSeeAll={()=>onSeeAll("sec-keyquestions")}/>
     </div>
     <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:8,marginBottom:6}}>
       <span style={{fontFamily:"'Poppins', sans-serif",fontWeight:700,fontSize:12,color:YELLOW,letterSpacing:1,textTransform:"uppercase"}}>Overview</span>
@@ -1682,7 +1682,9 @@ At most 8 deadlines, most urgent first.`;
 function CaseView({dossier,readOnly,chat,caseId,onRefreshOverview,refreshingOverview,onEditWitness,onEditTimeline,onEditEvidence,onMoveEvidence,onSaveAllegations,onSaveCaseSetup,onSaveDeadlines}){
   const [tab,setTab]=useState("summary");
   const tabsRef=useRef(null);
-  const go=id=>{setTab(id);setTimeout(()=>tabsRef.current?.scrollIntoView({behavior:"smooth",block:"start"}),0);};
+  // anchor: optional section id inside the tab (e.g. "sec-nextsteps"); the
+  // sticky tab bar is allowed for by each section's scrollMarginTop.
+  const go=(id,anchor)=>{setTab(id);setTimeout(()=>{const el=anchor&&document.getElementById(anchor);(el||tabsRef.current)?.scrollIntoView({behavior:"smooth",block:"start"});},0);};
   const tabs=[
     {id:"summary",label:"Summary"},
     (!readOnly||dossier.allegations)?{id:"allegations",label:"Allegations",count:dossier.allegations?.items?.length}:null,
@@ -1694,12 +1696,14 @@ function CaseView({dossier,readOnly,chat,caseId,onRefreshOverview,refreshingOver
   ].filter(Boolean);
   const active=tabs.some(t=>t.id===tab)?tab:"summary";
   return(<div>
-    <CaseAtAGlance dossier={dossier} onSeeAll={()=>go("summary")} onOpenAllegations={()=>go("allegations")} onRefreshOverview={readOnly?null:onRefreshOverview} refreshingOverview={refreshingOverview} onSaveCaseSetup={readOnly?null:onSaveCaseSetup}/>
+    <CaseAtAGlance dossier={dossier} onSeeAll={anchor=>go("summary",anchor)} onOpenAllegations={()=>go("allegations")} onRefreshOverview={readOnly?null:onRefreshOverview} refreshingOverview={refreshingOverview} onSaveCaseSetup={readOnly?null:onSaveCaseSetup}/>
     <div ref={tabsRef} style={{scrollMarginTop:0}}/>
     <CaseTabs tabs={tabs} active={active} onChange={go}/>
     {active==="summary"&&<>
-      {(!readOnly||(dossier.deadlines||[]).length>0)&&<DeadlinesView dossier={dossier} readOnly={readOnly||!onSaveDeadlines} onSave={onSaveDeadlines}/>}
+      {(!readOnly||(dossier.deadlines||[]).length>0)&&<div id="sec-deadlines" style={{scrollMarginTop:70}}><DeadlinesView dossier={dossier} readOnly={readOnly||!onSaveDeadlines} onSave={onSaveDeadlines}/></div>}
+      <div id="sec-nextsteps" style={{scrollMarginTop:70}}/>
       <TextPanel title="Next Steps" icon="📌" text={dossier.next_steps} cleanNums download={()=>downloadPdf("nextsteps",dossier)} emptyText="Next steps will appear here…"/>
+      <div id="sec-keyquestions" style={{scrollMarginTop:70}}/>
       <TextPanel title="Key Questions in This Case" icon="❓" text={dossier.key_questions} cleanNums disclaimer download={()=>downloadPdf("keyquestions",dossier)} emptyText="Key questions will appear as you add evidence."/>
       <TextPanel title="Decision-Maker Summary" icon="⚖️" text={dossier.decision_summary} disclaimer download={()=>downloadPdf("decisionsummary",dossier)} emptyText="Decision-Maker Summary will appear after you add evidence. This is the one-page view for a judge, ombudsman, or regulator."/>
       {dossier.institution_response&&<TextPanel title="The Strongest Answer to Your Case" icon="⚔️" text={dossier.institution_response} disclaimer intro={<p style={{margin:"0 0 8px",fontSize:12,color:"#a0b4c8",lineHeight:1.6}}>Based strictly on the evidence filed so far. This identifies the strongest argument the evidence currently supports, what the evidence contradicts, and where no conclusion can yet be drawn. Check it against the actual response when it arrives.</p>}/>}

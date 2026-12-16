@@ -117,5 +117,6 @@ export default async function handler(req, res) {
   // Return the same shape processEvidence already expects from /api/claude,
   // so the existing client-side parsing (JSON.parse after cleaning
   // markdown fences) works completely unchanged.
-  return res.status(200).json({ content: [{ text: responseText }] });
+  // model is passed back for the browser's record of AI use.
+  return res.status(200).json({ content: [{ text: responseText }], model: data.model });
 }

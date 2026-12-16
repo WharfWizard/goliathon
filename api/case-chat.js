@@ -76,7 +76,7 @@ export default async function handler(req, res) {
   }
 
   // --- POST: send a message, stream back Claude's reply. ---
-  const { caseId, message } = req.body || {};
+  const { caseId, message, caseSetup } = req.body || {};
   if (!caseId || !message) {
     return res.status(400).json({ error: 'caseId and message are required' });
   }
@@ -156,7 +156,9 @@ export default async function handler(req, res) {
   // instead of reprocessing it. Minimum cacheable size is ~1024 tokens,
   // which this prompt comfortably exceeds once evidence and timeline data
   // are included.
-  const systemPrompt = buildCaseContextPrompt(caseData);
+  // The case set-up lives in the browser until the dossiers table has a
+  // column for it, so the browser sends it with each message.
+  const systemPrompt = buildCaseContextPrompt({ ...caseData, case_setup: caseData.case_setup || cleanCaseSetup(caseSetup) });
 
   // 6. Trim history to the most recent MAX_HISTORY_MESSAGES entries before
   // sending - see that constant's comment above for why.
@@ -297,11 +299,33 @@ function logChatUsage(usage, historyCount, contextChars, ownKey) {
   } catch (_) { /* logging must never break a request */ }
 }
 
+// Accepts only the known set-up fields, as short plain strings.
+function cleanCaseSetup(v) {
+  if (!v || typeof v !== 'object') return null;
+  const out = {};
+  for (const k of ['country', 'country_other', 'forum', 'stage', 'role', 'outcome', 'orders']) {
+    if (typeof v[k] === 'string' && v[k].trim()) out[k] = v[k].trim().slice(0, 600);
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+function describeCaseSetup(s) {
+  if (!s) return 'Not provided. Do not assume England and Wales: say which legal system any legal point assumes, and suggest the person completes the case set-up.';
+  const country = s.country === 'Other' ? (s.country_other || 'Other (not specified)') : s.country;
+  return [
+    ['Legal system', country], ['Court, tribunal or body', s.forum], ['Stage', s.stage],
+    ['The person is', s.role], ['Outcome they want', s.outcome], ['Orders or directions they must follow', s.orders],
+  ].filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`).join('\n');
+}
+
 function buildCaseContextPrompt(caseData) {
   return `You are Goliathon, an evidence-organisation assistant helping a self-representing litigant understand and work with their own case. You are not a solicitor and do not give legal advice or state legal conclusions as fact.
 
 CASE TITLE:
 ${caseData.case_title || 'Not available'}
+
+CASE SET-UP (stated by the person):
+${describeCaseSetup(caseData.case_setup)}
 
 OVERVIEW:
 ${caseData.overview || 'Not available'}
@@ -335,5 +359,9 @@ RULES:
 - Write in plain sentences and short paragraphs, as you would in a careful email. Where you list steps or questions, use a simple numbered list (1. 2. 3.). Do not use headings, bold, italics, tables or horizontal rules: replies are shown as plain text.
 - Keep answers as short as the question allows. Lead with the direct answer, then the detail.
 - Keep allegations at the level the evidence supports. Level 1 is unfair or damaging treatment (the person's experience); level 2 is a procedural irregularity (needs the specific rule or duty that applied and a record showing it was not followed); level 3 is criminal conduct such as fraud or corruption (needs explicit, precise evidence of a dishonest act and intent). Before treating something as level 2 or 3, check whether there was actually a duty to act. Evidence of something unexplained is not evidence of a crime, and an error is not evidence of dishonesty.
-- Never state that anyone committed a crime. When drafting letters, describe the evidence, name the discrepancy and ask the right body to explain or investigate; a suspicion of crime is something to report to the police or a prosecutor, worded as a concern. Suggest one institution, one issue and one clear request per letter, and a subject line that names the issue rather than an accusation.`;
+- Never state that anyone committed a crime. When drafting letters, describe the evidence, name the discrepancy and ask the right body to explain or investigate; a suspicion of crime is something to report to the police or a prosecutor, worded as a concern. Suggest one institution, one issue and one clear request per letter, and a subject line that names the issue rather than an accusation.
+- Apply the law and procedure of the legal system in the case set-up. Scotland and Northern Ireland have different law and courts from England and Wales; never apply one to another. If the legal system is not stated, say which one your answer assumes.
+- If a deadline, the person's liberty, their home, a child's safety or an injunction may be involved, say so plainly and suggest urgent help from a solicitor, law centre or advice service.
+- When an account is the person's own witness evidence, never add dates, conversations, recollections or anyone's intentions that the person has not given; keep their uncertainties as they are.
+- End every substantial answer with three short plain lines: "What is established:", "What is uncertain:" and "What to check yourself:". Skip them only for a brief reply to a simple question.`;
 }

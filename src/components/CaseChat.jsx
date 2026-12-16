@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from "react";
 import { aiHeaders, notifyAiError } from "../lib/userKey";
 import FormattedText from "./FormattedText";
+import { logAiUse } from "../lib/aiLog";
 
 const NAVY = "#00274d", YELLOW = "#ffc72c", WHITE = "#ffffff", PANEL = "#002a57", BORDER = "#003a6e", LIGHT = "#e8eef4";
 
@@ -12,7 +13,11 @@ const NAVY = "#00274d", YELLOW = "#ffc72c", WHITE = "#ffffff", PANEL = "#002a57"
 // loads prior history on mount, and lets the user edit or delete their own
 // messages (edit removes the message and its reply, then refills the input
 // so it can be resent — matching how most chat tools handle "edit").
-export default function CaseChat({ caseId }) {
+// Starts a practice hearing: the AI asks one question at a time and
+// challenges unsupported points (AEGIS guide, section 13).
+const PRACTICE_HEARING = "Let's practise a hearing. Act as a fair but searching judge or decision-maker, using only the evidence in this case. Ask me one question at a time and wait for my answer. Challenge anything I say that the evidence doesn't support, ask me where my evidence is, and include the difficult questions the other side might raise. Start with: what am I asking you to do, and why do you have the power to do it? When I say 'stop', tell me what I need to understand better.";
+
+export default function CaseChat({ caseId, caseSetup }) {
   const [messages, setMessages] = useState([]); // { id, role, content }
   const [input, setInput] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
@@ -86,12 +91,12 @@ export default function CaseChat({ caseId }) {
     }
   }
 
-  async function sendMessage() {
-    const text = input.trim();
+  async function sendMessage(preset) {
+    const text = (typeof preset === "string" ? preset : input).trim();
     if (!text || isStreaming) return;
 
     setError("");
-    setInput("");
+    if (typeof preset !== "string") setInput("");
     setMessages((prev) => [...prev, { id: null, role: "user", content: text }]);
     setMessages((prev) => [...prev, { id: null, role: "assistant", content: "" }]);
     setIsStreaming(true);
@@ -101,7 +106,7 @@ export default function CaseChat({ caseId }) {
       const response = await fetch("/api/case-chat", {
         method: "POST",
         headers: aiHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ caseId, message: text }),
+        body: JSON.stringify({ caseId, message: text, caseSetup: caseSetup || null }),
       });
 
       if (!response.ok) {
@@ -126,6 +131,7 @@ export default function CaseChat({ caseId }) {
         throw new Error("Something went wrong sending that message. Please try again.");
       }
 
+      logAiUse("Chat: " + (text.length > 80 ? text.slice(0, 80) + "…" : text), "claude-sonnet-4-6");
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
@@ -304,8 +310,17 @@ export default function CaseChat({ caseId }) {
             fontFamily: "'Open Sans', sans-serif",
           }}
         />
+        <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", alignItems: "center", flexWrap: "wrap" }}>
         <button
-          onClick={sendMessage}
+          onClick={() => sendMessage(PRACTICE_HEARING)}
+          disabled={isStreaming}
+          title="The AI asks you one question at a time, like a hearing, and challenges points your evidence doesn't support"
+          style={{ background: "none", border: `1px solid ${BORDER}`, borderRadius: 8, color: YELLOW, fontFamily: "'Poppins', sans-serif", fontWeight: 700, fontSize: 12, padding: "8px 14px", cursor: isStreaming ? "not-allowed" : "pointer", opacity: isStreaming ? 0.4 : 1 }}
+        >
+          🎙 Practise a hearing
+        </button>
+        <button
+          onClick={() => sendMessage()}
           disabled={isStreaming || !input.trim()}
           style={{
             alignSelf: "flex-end",
@@ -324,6 +339,7 @@ export default function CaseChat({ caseId }) {
         >
           Send
         </button>
+        </div>
       </div>
     </div>
   );

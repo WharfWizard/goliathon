@@ -2,6 +2,7 @@ import { useState, useRef, useCallback, useEffect } from "react";
 import CaseChat from "./components/CaseChat";
 import OwnKeyPanel from "./components/OwnKeyPanel";
 import FormattedText,{InlineText} from "./components/FormattedText";
+import {logAiUse,setAiLogCase,getAiLog,setAiLogChecks,aiLogCsv} from "./lib/aiLog";
 import { aiHeaders, notifyAiError } from "./lib/userKey";
 import { createClient } from "@supabase/supabase-js";
 
@@ -16,9 +17,32 @@ const NAVY="#00274d",YELLOW="#ffc72c",WHITE="#ffffff",GREY="#555555",PANEL="#002
 const SYSTEM=`You are the Goliathon AI created by Steve Conley, Founder of Get SAFE (Support After Financial Exploitation) and the Academy of Life Planning. Goliathon builds a professional evidence dossier for anyone in a dispute with an institution. Core values: dignity, precision, clarity, empowerment. Never give legal, financial, or mental-health advice. Write in plain English. Be warm, calm, and strategic. Never use markdown formatting (no asterisks, hashes, tables or horizontal rules) in any field: text is shown as written. For lists, use simple numbered lines (1. 2. 3.). Never present an allegation of criminal conduct (fraud, corruption, conspiracy, collusion, cover-up) as established fact, and never state that anyone committed a crime: describe what the evidence shows and what remains to be explained.`;
 
 // Supabase
+// Fields added after the dossiers table was created. They are saved to the
+// cloud once the table has a column for each (one SQL line, see the pull
+// request); until then the save retries without them and they stay in this
+// browser's copy of the case, so the rest of the case still saves.
+const OPTIONAL_DB_FIELDS=["allegations","case_setup","deadlines"];
+let dbHasOptionalFields=null; // null = not yet known this session
+async function sendDossier(payload,isUpdate){
+  if(isUpdate){
+    const r=await fetch("/api/dossier",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+    const d=await r.json().catch(()=>({error:"Unreadable reply from the server"}));
+    if(r.ok&&!d.error)return d;
+  }
+  const r=await fetch("/api/dossier",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+  const d=await r.json().catch(()=>({error:"Unreadable reply from the server"}));
+  if(!r.ok||d.error)throw new Error(d.error||("Save failed ("+r.status+")"));
+  return d;
+}
+// Throws when the save fails, so the page can say so instead of showing "Saved".
 async function saveDossierToDb(payload,isUpdate){
-  if(isUpdate){const r=await fetch("/api/dossier",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});const d=await r.json();if(!d.error)return d;}
-  const r=await fetch("/api/dossier",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});return r.json();
+  const stripped={...payload};OPTIONAL_DB_FIELDS.forEach(k=>delete stripped[k]);
+  if(dbHasOptionalFields===false)return sendDossier(stripped,isUpdate);
+  try{const d=await sendDossier(payload,isUpdate);dbHasOptionalFields=true;return d;}
+  catch(e){
+    if(/schema cache|column/i.test(e.message||"")){dbHasOptionalFields=false;return sendDossier(stripped,isUpdate);}
+    throw e;
+  }
 }
 async function loadDossierFromDb(id){const r=await fetch(`/api/dossier?share_id=${id}`);if(!r.ok)return null;return r.json();}
 async function deleteDossierFromDb(id){const r=await fetch("/api/dossier",{method:"DELETE",headers:{"Content-Type":"application/json"},body:JSON.stringify({share_id:id})});return r.ok;}
@@ -39,6 +63,15 @@ const supabaseBrowser=createClient(import.meta.env.VITE_SUPABASE_URL,import.meta
 // Shared between processEvidence (small/direct files) and processLargeFile
 // (large PDFs routed through Storage) so both paths produce identical
 // analysis — a future prompt change only needs to happen here.
+// The person's own description of where the case is. Every AI prompt that
+// uses the case context gets it, so the right legal system is applied.
+function caseSetupText(s){
+  if(!s||!Object.values(s).some(v=>String(v||"").trim()))return "\n\nCASE SET-UP: not provided. Do not assume England and Wales: where a point depends on the law, say which legal system it assumes.";
+  const country=s.country==="Other"?(s.country_other||"Other (not specified)"):s.country;
+  const lines=[["Legal system",country],["Court, tribunal or body",s.forum],["Stage",s.stage],["The person is",s.role],["Outcome they want",s.outcome],["Orders or directions they must follow",s.orders]].filter(([,v])=>v&&String(v).trim()).map(([k,v])=>k+": "+String(v).trim().slice(0,600));
+  return "\n\nCASE SET-UP (stated by the person):\n"+lines.join("\n")+"\nApply the law and procedure of this legal system. Scotland and Northern Ireland differ from England and Wales; never apply one to another.";
+}
+
 // Builds the "existing case" context sent with each new document, so the AI sees
 // the WHOLE case and not just the opening few hundred characters of it.
 function buildExistingCaseContext(dossier){
@@ -51,7 +84,7 @@ function buildExistingCaseContext(dossier){
   const perEntry=Math.max(60,Math.min(220,Math.floor(15500/Math.max(1,tl.length))-20));
   const tlText=tl.map(t=>"["+(t.date||"undated")+"] "+cut(t.event,perEntry)).join("\n");
   const evText=ev.map((e,i)=>"#"+String(i+1).padStart(3,"0")+" "+(e.title||"Untitled")+" ("+(e.date||"undated")+")"+((e.attachments||[]).length?" with "+e.attachments.length+" attachment"+(e.attachments.length!==1?"s":""):"")).join("\n");
-  return "\n\nExisting case:\nTitle: "+(dossier.case_title||"Unknown")+
+  return caseSetupText(dossier.case_setup)+"\n\nExisting case:\nTitle: "+(dossier.case_title||"Unknown")+
     "\nOverview: "+cut(dossier.overview,2500)+
     "\nTimeline ("+tl.length+" entries, all shown):\n"+cut(tlText,16000)+
     "\nWitness statement so far: "+cut(dossier.witness_statement,4000)+
@@ -66,7 +99,7 @@ function buildExistingCaseContext(dossier){
 function buildEvidencePrompt(dossier){
   const nextStepsText=typeof dossier?.next_steps==="string"?dossier.next_steps:Array.isArray(dossier?.next_steps)?dossier.next_steps.join("\n"):"";
   const existing=buildExistingCaseContext(dossier);
-  return `${existing}\n\nAnalyse this evidence and return ONLY valid JSON with no preamble or markdown:\n{"case_title":"short case title","evidence_item":{"title":"descriptive title","date":"DD Mon YYYY or null","type":"Letter/Email/Statement/Report/Photo/Web Page/Other","summary":"2-3 sentence factual summary of what this document shows","facts_observed":"one sentence listing only what is directly stated or shown in the document — no interpretation","significance":"one or two short sentences, no more than 45 words in total, interpretation only, saying why this matters to the case. Use cautious wording such as appears to indicate, is relevant to, or would show if accurate. Never use the words establishes, proves, confirms, demonstrates conclusively, beyond doubt or beyond dispute, and never state a legal conclusion or a finding about who is at fault. Where the document is an account written by one party, for example an email, letter or statement from an individual or organisation, say so and treat its contents as that party reporting events and not as established fact. Do not repeat the facts already given in facts_observed — clearly interpretive"},"timeline_entry":{"date":"DD Mon YYYY or null","event":"one sentence","evidence":"reference to this document"},"witness_update":"one or two new sentences in first person, stating only what this document shows the person themselves said, did, received or experienced. Do not add events, motives, feelings or conclusions the document does not state, and do not use relative times such as today or this morning: use the date from the document. Where the person only knows something from this document, say so, for example According to the letter dated 12 May 2024, I was told that. If the document says nothing about the person's own experience, return an empty string","next_steps_update":"updated numbered list of 3-5 priority actions. Where a step involves escalation, explain the financial and procedural risk specific to that route. Distinguish between: (a) internal complaints and FOS referrals — free for consumers, no adverse costs exposure; (b) FCA or regulatory reporting — does not adjudicate individual complaints or obtain individual redress; (c) civil litigation — court fees, professional fees and an adverse costs order may arise depending on track and claim type. Do not imply adverse-costs exposure where it does not ordinarily arise.","key_questions_update":"updated list of 3-5 plain-language questions this case still needs to answer, from the survivor's point of view","institution_response":"the strongest reasonable answer to this case, based strictly on the current evidence. Apply four disciplines: (1) Identify the strongest argument the institution could make that is supported by the current evidence — do not invent motives, facts or defences. (2) Where the evidence contradicts that argument, say so precisely. (3) Where the evidence leaves the argument open, say so. (4) Where the evidence does not yet allow any prediction, state that plainly. Write 2-4 sentences maximum. Do not speculate beyond what the evidence supports.","decision_summary_update":"updated one-page decision-maker summary of the WHOLE case as it now stands (drawing on all evidence filed, not mainly this document) with: (1) What this case is about — 2 sentences; (2) The core dispute — bullet list of 3-5 unanswered questions the institution cannot yet answer; (3) Strongest evidence — the 2-3 most significant items filed so far; (4) What the institution will likely argue — one sentence on their probable counter-position based only on the evidence; (5) Resource asymmetry — identify any material asymmetry in financial resources, information, legal representation or capacity to sustain the dispute. Explain its practical effect without treating inequality as evidence of misconduct. Where the evidence shows costs threats or procedural demands were actually used, describe them precisely. Distinguish between unequal capacity and demonstrated exploitation of it — power imbalance is context, abuse of power requires evidence; (6) What happens next — the single most important action. Written in plain English for a judge, ombudsman, or regulator reading this for the first time."}`;
+  return `${existing}\n\nAnalyse this evidence and return ONLY valid JSON with no preamble or markdown:\n{"case_title":"short case title","evidence_item":{"title":"descriptive title","date":"DD Mon YYYY or null","type":"Letter/Email/Statement/Report/Photo/Web Page/Other","summary":"2-3 sentence factual summary of what this document shows","facts_observed":"one sentence listing only what is directly stated or shown in the document — no interpretation","significance":"one or two short sentences, no more than 45 words in total, interpretation only, saying why this matters to the case. Use cautious wording such as appears to indicate, is relevant to, or would show if accurate. Never use the words establishes, proves, confirms, demonstrates conclusively, beyond doubt or beyond dispute, and never state a legal conclusion or a finding about who is at fault. Where the document is an account written by one party, for example an email, letter or statement from an individual or organisation, say so and treat its contents as that party reporting events and not as established fact. Do not repeat the facts already given in facts_observed — clearly interpretive"},"timeline_entry":{"date":"DD Mon YYYY or null","event":"one sentence","evidence":"reference to this document"},"witness_update":"one or two new sentences in first person, stating only what this document shows the person themselves said, did, received or experienced. Do not add events, motives, feelings or conclusions the document does not state, and do not use relative times such as today or this morning: use the date from the document. Where the person only knows something from this document, say so, for example According to the letter dated 12 May 2024, I was told that. Never supply a date the document does not give (write: on a date not shown in the document), never describe another person's intentions, motives or state of mind, and keep any uncertainty the document shows. This is a draft for the person to check against their own memory, not their evidence. If the document says nothing about the person's own experience, return an empty string","next_steps_update":"updated numbered list of 3-5 priority actions. Where a step involves escalation, explain the financial and procedural risk specific to that route. Distinguish between: (a) internal complaints and FOS referrals — free for consumers, no adverse costs exposure; (b) FCA or regulatory reporting — does not adjudicate individual complaints or obtain individual redress; (c) civil litigation — court fees, professional fees and an adverse costs order may arise depending on track and claim type. Do not imply adverse-costs exposure where it does not ordinarily arise.","key_questions_update":"updated list of 3-5 plain-language questions this case still needs to answer, from the survivor's point of view","institution_response":"the strongest reasonable answer to this case, based strictly on the current evidence. Apply four disciplines: (1) Identify the strongest argument the institution could make that is supported by the current evidence — do not invent motives, facts or defences. (2) Where the evidence contradicts that argument, say so precisely. (3) Where the evidence leaves the argument open, say so. (4) Where the evidence does not yet allow any prediction, state that plainly. Write 2-4 sentences maximum. Do not speculate beyond what the evidence supports.","decision_summary_update":"updated one-page decision-maker summary of the WHOLE case as it now stands (drawing on all evidence filed, not mainly this document) with: (1) What this case is about — 2 sentences; (2) The core dispute — bullet list of 3-5 unanswered questions the institution cannot yet answer; (3) Strongest evidence — the 2-3 most significant items filed so far; (4) What the institution will likely argue — one sentence on their probable counter-position based only on the evidence; (5) Resource asymmetry — identify any material asymmetry in financial resources, information, legal representation or capacity to sustain the dispute. Explain its practical effect without treating inequality as evidence of misconduct. Where the evidence shows costs threats or procedural demands were actually used, describe them precisely. Distinguish between unequal capacity and demonstrated exploitation of it — power imbalance is context, abuse of power requires evidence; (6) What happens next — the single most important action. Written in plain English for a judge, ombudsman, or regulator reading this for the first time."}`;
 }
 
 // Writes the case overview from the WHOLE timeline, as its own short call,
@@ -88,7 +121,7 @@ Write the case overview for someone reading this case for the first time. 4-5 se
 
 Always reply with ONLY valid JSON, no preamble, explanation or markdown:
 {"overview":"the overview"}`;
-  const parsed=extractJson(await callClaude([{role:"user",content:prompt}]));
+  const parsed=extractJson(await callClaude([{role:"user",content:prompt}],"Wrote the case overview"));
   return toDisplayText(parsed.overview)||"";
 }
 // Adds the whole-case overview to a dossier; keeps the old one if this fails.
@@ -204,10 +237,12 @@ function sortWitnessByDate(text){
   return [...head,...sorted].flatMap(g=>g.paras).join("\n\n");
 }
 function formatDate(iso){if(!iso)return"";try{return new Date(iso).toLocaleDateString("en-GB",{day:"numeric",month:"short",year:"numeric"});}catch{return iso;}}
-async function callClaude(messages){
+// task: plain words for the AI-use record (see src/lib/aiLog.js).
+async function callClaude(messages,task="AI analysis"){
   const r=await fetch("/api/claude",{method:"POST",headers:aiHeaders({"Content-Type":"application/json"}),body:JSON.stringify({model:"claude-sonnet-4-6",max_tokens:8000,system:SYSTEM,messages})});
   const d=await r.json();
   if(d.error||d.type==='error'){notifyAiError(d);throw new Error(d.error||d.error_message||'API error');}
+  logAiUse(task,d.model);
   return d.content?.[0]?.text||"";
 }
 function fileToBase64(file){return new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result.split(",")[1]);r.onerror=rej;r.readAsDataURL(file);});}
@@ -276,6 +311,7 @@ async function describeAttachment(file,shareId){
           const res=await fetch("/api/process-large-file",{method:"POST",headers:aiHeaders({"Content-Type":"application/json"}),body:JSON.stringify({storagePath,mediaType:'application/pdf',promptText:`Attachment filename: ${name}\n\n${ATTACHMENT_PROMPT}`})});
           const data=await res.json();
           if(data.error){notifyAiError(data);throw new Error(data.error);}
+          logAiUse("Read an attachment: "+name,data.model);
           return data.content?.[0]?.text||"";
         }));
       }
@@ -291,7 +327,7 @@ async function describeAttachment(file,shareId){
     }else{
       return notRead("this file type is not supported.");
     }
-    return finishAttachment(name,await ai(()=>callClaude([{role:"user",content}])));
+    return finishAttachment(name,await ai(()=>callClaude([{role:"user",content}],"Read an attachment: "+name)));
   }catch(e){if(e.aiError)throw e;return notRead(e.message||"something went wrong.");}
 }
 function finishAttachment(name,responseText){
@@ -472,6 +508,19 @@ function withAttachmentNotes(e,itemNumber){
   const lines=att.map((a,k)=>`${attachmentLabel(itemNumber,k)} ${a.title||a.filename}${a.date?" ("+a.date+")":""}: ${a.summary||""}`);
   return [e.facts_observed,`Attachments (${att.length}): `+lines.join(" ")].filter(Boolean).join(" ");
 }
+// PDF: the case set-up and deadlines, with each deadline's checked status.
+const DEADLINES_PDF_NOTE="Deadlines marked NOT YET CHECKED were suggested by Goliathon, or entered without being checked. Read the original order, rule or letter before relying on any date.";
+function caseSetupPdfText(s){
+  const country=s&&(s.country==="Other"?(s.country_other||"Other"):s.country);
+  const lines=s?[["Legal system",country],["Court, tribunal or body",s.forum],["Stage",s.stage],["The person is",s.role],["Outcome wanted",s.outcome],["Orders or directions",s.orders]].filter(([,v])=>v&&String(v).trim()):[];
+  return "Where the case is (as stated by the person):\n"+(lines.length?lines.map(([k,v])=>k+": "+String(v).trim()).join("\n"):"Not set up yet.");
+}
+function deadlinePdfItems(dossier){
+  const list=sortDeadlines(dossier.deadlines);
+  if(!list.length)return [{type:"body",text:"No deadlines recorded."}];
+  return [{type:"body",text:DEADLINES_PDF_NOTE},...list.map((d,i)=>({type:"timeline",num:i+1,total:list.length,date:fmtIso(d.date)+(d.checked?"  -  Checked against the original":"  -  NOT YET CHECKED"),event:d.action,evidence:[d.rule&&"Rule or order: "+d.rule,d.trigger&&"Starts from: "+d.trigger,d.how&&"How it is worked out: "+d.how,d.source==="ai"?"Suggested by Goliathon":"Added by you"].filter(Boolean).join(". ")}))];
+}
+function hasSetupOrDeadlines(d){return (d.deadlines||[]).length>0||setupSummary(d.case_setup).length>0;}
 async function downloadPdf(sectionKey,dossier){
   if(!window.jspdf){alert("PDF library not loaded yet. Please wait a moment and try again.");return;}
   const logoB64=await loadLogoBase64();
@@ -484,9 +533,10 @@ async function downloadPdf(sectionKey,dossier){
   const sections={
     overview:{title:"Case Overview",data:()=>[{type:"body",text:dossier.overview||"No overview available."}]},
     timeline:{title:"Chronological Timeline",data:()=>sortTimeline(dossier.timeline||[]).map((t,i)=>({type:"timeline",num:i+1,date:t.date||"Date unknown",event:t.event,evidence:t.evidence}))},
-    statement:{title:"Witness Statement",data:()=>[{type:"body",text:dossier.witness_statement||"No statement available."}]},
+    statement:{title:"Draft Chronology (not a witness statement)",data:()=>[{type:"body",text:"DRAFT - generated by Goliathon from your documents. It is not your witness statement. A witness statement must be your own account in your own words: check every sentence against your memory and rewrite it before using any of it."},{type:"body",text:dossier.witness_statement||"No chronology available."}]},
     evidence:{title:`Evidence Library — ${(dossier.evidence||[]).length} ${(dossier.evidence||[]).length===1?"Item":"Items"}`,data:()=>(dossier.evidence||[]).map((e,i)=>({type:"evidence",num:i+1,title:e.title,date:e.date,docType:e.type,summary:e.summary,factsObserved:withAttachmentNotes(e,i+1),significance:e.significance,redFlags:e.red_flags}))},
     nextsteps:{title:"Next Steps",data:()=>[{type:"body",text:dossier.next_steps||"No next steps available."}]},
+    deadlines:{title:"Case Set-up and Deadlines",data:()=>[{type:"body",text:caseSetupPdfText(dossier.case_setup)},...deadlinePdfItems(dossier)]},
     institutionresponse:{title:"The Strongest Answer to Your Case",data:()=>[{type:"body",text:(dossier.institution_response?"Based strictly on the evidence filed so far:\n\n"+dossier.institution_response:"Not yet generated.")+"\n\n"+AI_DISCLAIMER_PDF_TEXT}]},
     keyquestions:{title:"Key Questions in This Case",data:()=>[{type:"body",text:(dossier.key_questions||"No key questions identified yet.")+"\n\n"+AI_DISCLAIMER_PDF_TEXT}]},
     decisionsummary:{title:"Decision-Maker Summary",data:()=>[{type:"body",text:(dossier.decision_summary||"Decision-Maker Summary not yet generated.")+"\n\n"+AI_DISCLAIMER_PDF_TEXT}]},
@@ -494,9 +544,10 @@ async function downloadPdf(sectionKey,dossier){
       const items=[];
       items.push({type:"sectionHeader",title:"Case Overview"});
       items.push({type:"body",text:dossier.overview||""});
+      if(hasSetupOrDeadlines(dossier)){items.push({type:"sectionHeader",title:"Case Set-up and Deadlines"});items.push({type:"body",text:caseSetupPdfText(dossier.case_setup)});items.push(...deadlinePdfItems(dossier));}
       items.push({type:"sectionHeader",title:"Chronological Timeline"});
       sortTimeline(dossier.timeline||[]).forEach((t,i)=>items.push({type:"timeline",num:i+1,date:t.date||"Date unknown",event:t.event,evidence:t.evidence}));
-      items.push({type:"sectionHeader",title:"Witness Statement"});
+      items.push({type:"sectionHeader",title:"Draft Chronology (not a witness statement)"});
       items.push({type:"body",text:dossier.witness_statement?"DRAFT - generated by Goliathon from your documents, not a statement you have made. Check that every sentence is accurate, and put it in your own words, before using it anywhere.\n\n"+dossier.witness_statement:""});
       items.push({type:"sectionHeader",title:`Evidence Library — ${(dossier.evidence||[]).length} ${(dossier.evidence||[]).length===1?"Item":"Items"}`});
       (dossier.evidence||[]).forEach((e,i)=>items.push({type:"evidence",num:i+1,title:e.title,date:e.date,docType:e.type,summary:e.summary,factsObserved:withAttachmentNotes(e,i+1),significance:e.significance,redFlags:e.red_flags}));
@@ -570,7 +621,7 @@ async function downloadPdf(sectionKey,dossier){
         for(const rl of doc.splitTextToSize(item.evidence,contentWidth-22)){doc.text(rl,margin+10,ey);ey+=3.5;}
       }
       // Connector line
-      if(item.num<(dossier.timeline||[]).length){
+      if(item.num<(item.total??(dossier.timeline||[]).length)){
         doc.setDrawColor(0,58,110);doc.setLineWidth(0.3);
         doc.line(margin+4,y+7,margin+4,ey+1);
       }
@@ -813,7 +864,7 @@ Re-analyse this evidence item using the person's correction as the accurate posi
 
 Return ONLY valid JSON, no preamble or markdown:
 {"summary":"2-3 sentence corrected summary","facts_observed":"one sentence, corrected facts only — no interpretation","significance":"one sentence, corrected interpretation only — clearly distinguishable from fact"}`;
-      const text=await callClaude([{role:"user",content:prompt}]);
+      const text=await callClaude([{role:"user",content:prompt}],"Re-analysed an evidence item after my correction");
       const parsed=extractJson(text);
       if(parsed.summary)setSummary(parsed.summary);
       if(parsed.facts_observed)setFactsObserved(parsed.facts_observed);
@@ -880,7 +931,7 @@ Identify only the paragraphs this correction affects and rewrite just those, app
 Always reply with ONLY valid JSON, no preamble, explanation or markdown:
 {"edits":[{"paragraph":paragraph number,"revised":"the corrected paragraph, or an empty string to remove it"}]}
 If no paragraph needs to change, reply {"edits":[]}.`;
-      const responseText=await callClaude([{role:"user",content:prompt}]);
+      const responseText=await callClaude([{role:"user",content:prompt}],"Applied my correction");
       const parsed=extractJson(responseText);
       const edits=Array.isArray(parsed.edits)?parsed.edits:[];
       const next=[...paras];let changed=0;
@@ -895,7 +946,7 @@ If no paragraph needs to change, reply {"edits":[]}.`;
 
   return(<div style={{position:"fixed",inset:0,background:"#000000cc",display:"flex",alignItems:"center",justifyContent:"center",zIndex:1000}}>
     <div style={{background:PANEL,border:`1px solid ${BORDER}`,borderRadius:16,padding:26,maxWidth:520,width:"90%",maxHeight:"90vh",overflowY:"auto"}}>
-      <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:18}}><h3 style={{margin:0,fontFamily:"'Poppins', sans-serif",color:WHITE,fontSize:16,fontWeight:700}}>Edit Witness Statement</h3><Btn small variant="subtle" onClick={onClose}>✕</Btn></div>
+      <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:18}}><h3 style={{margin:0,fontFamily:"'Poppins', sans-serif",color:WHITE,fontSize:16,fontWeight:700}}>Edit Draft Chronology</h3><Btn small variant="subtle" onClick={onClose}>✕</Btn></div>
 
       {!showCorrection&&<div style={{background:"#ffc72c14",border:"1px solid #ffc72c40",borderRadius:8,padding:"10px 12px",marginBottom:16}}>
         <p style={{margin:"0 0 8px",fontSize:12,color:"#c8dae6",lineHeight:1.6}}>Something inaccurate here? You can edit the text directly below, or tell Goliathon what's wrong and have it rewrite the statement.</p>
@@ -916,7 +967,7 @@ If no paragraph needs to change, reply {"edits":[]}.`;
         </div>
       </div>}
 
-      <label style={{fontSize:11,color:"#a0b4c8",letterSpacing:1,textTransform:"uppercase",fontFamily:"'Poppins', sans-serif",display:"block",marginBottom:3}}>Witness Statement</label>
+      <label style={{fontSize:11,color:"#a0b4c8",letterSpacing:1,textTransform:"uppercase",fontFamily:"'Poppins', sans-serif",display:"block",marginBottom:3}}>Draft chronology</label>
       <textarea value={value} onChange={e=>setValue(e.target.value)} rows={10} style={{width:"100%",background:"#001e3d",border:`1px solid ${BORDER}`,borderRadius:6,padding:"9px 11px",color:LIGHT,fontSize:13,outline:"none",fontFamily:"'Open Sans', sans-serif",resize:"vertical",boxSizing:"border-box",lineHeight:1.6}}/>
       <AIDisclaimer/>
       <div style={{display:"flex",gap:8,justifyContent:"flex-end",marginTop:16}}>
@@ -952,7 +1003,7 @@ Rewrite the timeline entry applying this correction. Goliathon orders the timeli
 
 Always reply with ONLY valid JSON, no preamble, explanation or markdown:
 {"date":"corrected date as DD Mon YYYY","event":"corrected one-sentence event description"}`;
-      const responseText=await callClaude([{role:"user",content:prompt}]);
+      const responseText=await callClaude([{role:"user",content:prompt}],"Applied my correction");
       const parsed=extractJson(responseText);
       if(parsed.date)setDate(parsed.date);
       if(parsed.event)setEvent(parsed.event);
@@ -1011,8 +1062,9 @@ function DownloadModal({dossier,onClose}){
     {label:"Complete Dossier",desc:"All sections — full branded PDF",icon:"📁",action:()=>downloadPdf("complete",dossier)},
     {label:"Decision-Maker Summary",desc:"One page for judge or ombudsman",icon:"⚖️",action:()=>downloadPdf("decisionsummary",dossier)},
       {label:"Case Overview",desc:"Summary and context",icon:"📋",action:()=>downloadPdf("overview",dossier)},
+    {label:"Deadlines",desc:"Case set-up and deadlines, with checked status",icon:"⏰",action:()=>downloadPdf("deadlines",dossier)},
     {label:"Timeline",desc:"Chronological events",icon:"📅",action:()=>downloadPdf("timeline",dossier)},
-    {label:"Witness Statement",desc:"First-person account",icon:"📝",action:()=>downloadPdf("statement",dossier)},
+    {label:"Draft Chronology",desc:"AI draft to help you write your own account",icon:"📝",action:()=>downloadPdf("statement",dossier)},
     {label:"Evidence Library",desc:"All items with cover notes",icon:"🗂️",action:()=>downloadPdf("evidence",dossier)},
     {label:"Next Steps",desc:"Priority actions",icon:"📌",action:()=>downloadPdf("nextsteps",dossier)},
     {label:"Key Questions",desc:"What this case still needs to answer",icon:"❓",action:()=>downloadPdf("keyquestions",dossier)},
@@ -1062,13 +1114,27 @@ function GlanceList({title,items,emptyText,onSeeAll}){
   </div>);
 }
 
-function CaseAtAGlance({dossier,onSeeAll,onOpenAllegations,onRefreshOverview,refreshingOverview}){
+function CaseAtAGlance({dossier,onSeeAll,onOpenAllegations,onRefreshOverview,refreshingOverview,onSaveCaseSetup}){
+  const [editingSetup,setEditingSetup]=useState(false);
+  const setupBits=setupSummary(dossier.case_setup);
+  const upcoming=sortDeadlines(dossier.deadlines).filter(d=>d.date).slice(0,3);
   const tl=dossier.timeline||[],ev=dossier.evidence||[];
   const dated=sortTimeline(tl).filter(t=>parseDateLoose(t&&t.date)!=null);
   const range=dated.length?`${dated[0].date} – ${dated[dated.length-1].date}`:null;
   const status=[`${ev.length} document${ev.length!==1?"s":""}`,`${tl.length} timeline event${tl.length!==1?"s":""}`,range,dossier.updated_at?`updated ${formatDate(dossier.updated_at)}`:null].filter(Boolean);
   return(<Panel title="Case at a glance" icon="🧭">
     <div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:14}}>{status.map((s,i)=><Tag key={i} color={i===0?YELLOW:"#7a96b0"}>{s}</Tag>)}</div>
+    {editingSetup&&onSaveCaseSetup?<CaseSetupEditor setup={dossier.case_setup} onCancel={()=>setEditingSetup(false)} onSave={f=>{onSaveCaseSetup(f);setEditingSetup(false);}}/>:
+    <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",marginBottom:14,fontSize:12,color:LIGHT}}>
+      <span style={{fontFamily:"'Poppins', sans-serif",fontWeight:700,fontSize:12,color:YELLOW,letterSpacing:1,textTransform:"uppercase"}}>Where your case is</span>
+      {setupBits.length?setupBits.map((b,i)=><Tag key={i} color="#a0b4c8">{b}</Tag>):<span style={{color:YELLOW}}>Not set up yet: Goliathon doesn't know which legal system applies.</span>}
+      {onSaveCaseSetup&&<button onClick={()=>setEditingSetup(true)} style={linkBtn}>{setupBits.length?"Edit":"Set up now →"}</button>}
+    </div>}
+    {upcoming.length>0&&<div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",marginBottom:14,fontSize:12}}>
+      <span style={{fontFamily:"'Poppins', sans-serif",fontWeight:700,fontSize:12,color:YELLOW,letterSpacing:1,textTransform:"uppercase"}}>Next deadlines</span>
+      {upcoming.map(d=>{const due=dueLabel(daysUntil(d.date));return <span key={d.id} style={{background:"#001e3d",border:`1px solid ${d.checked?BORDER:YELLOW+"60"}`,borderRadius:20,padding:"3px 10px",color:LIGHT}}>{fmtIso(d.date)}{due&&<span style={{color:due.c,fontWeight:600}}> ({due.t})</span>} · {d.action.length>40?d.action.slice(0,40)+"…":d.action}{!d.checked&&<span style={{color:YELLOW}}> · unchecked</span>}</span>;})}
+      <button onClick={onSeeAll} style={linkBtn}>All deadlines →</button>
+    </div>}
     {dossier.allegations?.items?.length>0&&<div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",marginBottom:14,fontSize:12,color:LIGHT}}>
       <span style={{fontFamily:"'Poppins', sans-serif",fontWeight:700,fontSize:12,color:YELLOW,letterSpacing:1,textTransform:"uppercase"}}>Central allegations</span>
       {[1,2,3].map(n=>{const c=dossier.allegations.items.filter(a=>Number(a.level)===n).length;return c?<LevelBadge key={n} level={n} prefix={`${c} × `}/>:null;})}
@@ -1198,20 +1264,6 @@ function EvidenceView({dossier,onEdit,onMove}){
   </Panel>);
 }
 
-function StatementView({dossier,onEdit}){
-  const [full,setFull]=useState(false);
-  const text=toDisplayText(dossier.witness_statement);
-  const paras=splitParagraphs(text);
-  const long=paras.length>3;
-  return(<Panel title="Witness Statement" icon="📝" action={<div style={{display:"flex",gap:6}}>{onEdit&&<Btn small variant="ghost" onClick={onEdit}>✏</Btn>}<Btn small variant="ghost" onClick={()=>downloadPdf("statement",dossier)}>↓</Btn></div>}>
-    {!text?<EmptyState text="Building statement…"/>:<>
-      {long&&<p style={{margin:"0 0 10px",fontSize:12,color:"#7a96b0"}}>{paras.length} paragraphs, in date order.</p>}
-      <p style={{margin:0,fontSize:13,lineHeight:1.9,color:LIGHT,whiteSpace:"pre-wrap"}}>{(long&&!full?paras.slice(0,2):paras).join("\n\n")}</p>
-      {long&&<button style={{...linkBtn,marginTop:10}} onClick={()=>setFull(!full)}>{full?"Show less ↑":`Read the full statement (${paras.length-2} more paragraphs) →`}</button>}
-    </>}
-  </Panel>);
-}
-
 function TextPanel({title,icon,text,download,disclaimer,intro,emptyText,cleanNums}){
   return(<Panel title={title} icon={icon} action={download?<Btn small variant="ghost" onClick={download}>↓</Btn>:null}>
     {intro}
@@ -1259,7 +1311,7 @@ Identify the 3 to 5 CENTRAL allegations in this case: the points the person most
 
 Return ONLY valid JSON, with no text before or after it:
 {"allegations":[{"allegation":"one plain sentence, written as an allegation and not as a fact","against":"the person or body it concerns","level":1,"level_claimed":1,"duty":"the specific rule, duty or procedure relied on and its source, or Not yet identified","evidence":["#012","#045"],"evidence_summary":"at most 50 words: what the cited items show","missing":"at most 50 words: what would be needed to support this at its level, or to raise it a level","suggested_wording":"one or two sentences of evidence-led wording for a letter: describe the evidence, name the discrepancy, ask the right body to explain or investigate"}],"note":"one sentence on the overall picture"}`;
-  const parsed=extractJson(await callClaude([{role:"user",content:prompt}]));
+  const parsed=extractJson(await callClaude([{role:"user",content:prompt}],"Drafted the central allegations"));
   if(!parsed||!Array.isArray(parsed.allegations))throw new Error("The analysis came back incomplete. Please try again.");
   return {items:parsed.allegations.slice(0,5).map(a=>({...a,level:Math.min(3,Math.max(1,Number(a.level)||1)),level_claimed:a.level_claimed?Math.min(3,Math.max(1,Number(a.level_claimed)||1)):null})),note:toDisplayText(parsed.note),generated_at:new Date().toISOString(),evidence_count:(dossier.evidence||[]).length};
 }
@@ -1322,7 +1374,7 @@ ${draft}
 Return ONLY valid JSON, with no text before or after it:
 {"summary":"two sentences: the letter's main strength, then its main risk","request":"the specific answer or action the letter asks for, or null if none is clear","checks":[{"check":"One institution, one issue","ok":true,"note":"one short sentence"},{"check":"A clear request","ok":true,"note":""},{"check":"Subject names the issue, not an accusation","ok":true,"note":""},{"check":"Everyone copied in has a reason","ok":true,"note":""},{"check":"Allegations match the evidence","ok":true,"note":""},{"check":"Calm, precise wording","ok":true,"note":""}],"flags":[{"quote":"the exact sentence from the draft","issue":"Allegation stated as fact / Goes beyond the evidence / No duty identified / Unclear request / Emotive or absolute wording","level_claimed":3,"level_supported":2,"why":"one sentence","rewrite":"evidence-led replacement sentence"}],"subject_suggestion":"a subject line naming the issue","rewrite":"the full revised letter in plain text, same voice and sign-off"}
 At most 10 flags, most important first.`;
-    try{const p=extractJson(await callClaude([{role:"user",content:prompt}]));if(!p||!p.rewrite)throw new Error("The check came back incomplete. Please try again.");setResult(p);}
+    try{const p=extractJson(await callClaude([{role:"user",content:prompt}],"Checked a draft letter"));if(!p||!p.rewrite)throw new Error("The check came back incomplete. Please try again.");setResult(p);}
     catch(e){alert("Couldn't check the letter just now. Please try again.\n\n"+e.message);}
     setBusy(false);
   };
@@ -1391,7 +1443,7 @@ What the person wants from this reader: ${ask||"(not stated: end by asking wheth
 Structure, using these plain headings on their own lines: WHAT I AM ASKING; WHAT HAPPENED (at most 5 sentences); MY CENTRAL POINTS (at most 3, each with its level on the ladder and the evidence item numbers that support it); WHAT I CAN SEND YOU. State every point at the level the evidence supports. Never say anyone committed a crime; where there is a suspicion, say it is a concern you have asked, or will ask, the right body to investigate. No markdown symbols.
 
 Return ONLY valid JSON, with no text before or after it: {"brief":"the brief as plain text"}`;
-    try{const p=extractJson(await callClaude([{role:"user",content:prompt}]));if(!p||!p.brief)throw new Error("The brief came back empty. Please try again.");setBrief(toDisplayText(p.brief));}
+    try{const p=extractJson(await callClaude([{role:"user",content:prompt}],"Drafted a one-page brief"));if(!p||!p.brief)throw new Error("The brief came back empty. Please try again.");setBrief(toDisplayText(p.brief));}
     catch(e){alert("Couldn't write the brief just now. Please try again.\n\n"+e.message);}
     setBusy(false);
   };
@@ -1410,7 +1462,224 @@ Return ONLY valid JSON, with no text before or after it: {"brief":"the brief as 
   </Panel>);
 }
 
-function CaseView({dossier,readOnly,chat,onRefreshOverview,refreshingOverview,onEditWitness,onEditTimeline,onEditEvidence,onMoveEvidence,onSaveAllegations}){
+// ── YOUR ACCOUNT: draft chronology + Review my account ───────────────────────
+// A witness statement must stay the person's own evidence (AEGIS guide,
+// section 12; CPR Part 22 and 32 in England and Wales). Goliathon's
+// first-person text is a DRAFT CHRONOLOGY to help them write it, never the
+// statement itself. "Review my account" only tidies what the person wrote.
+function StatementView({dossier,onEdit}){
+  const [full,setFull]=useState(false);
+  const text=toDisplayText(dossier.witness_statement);
+  const paras=splitParagraphs(text);
+  const long=paras.length>3;
+  return(<Panel title="Draft chronology (not a witness statement)" icon="📝" action={<div style={{display:"flex",gap:6}}>{onEdit&&<Btn small variant="ghost" onClick={onEdit}>✏</Btn>}<Btn small variant="ghost" onClick={()=>downloadPdf("statement",dossier)}>↓</Btn></div>}>
+    <div style={{background:"#3a2a0020",border:`1px solid ${YELLOW}50`,borderRadius:8,padding:"10px 12px",marginBottom:12,fontSize:12,color:LIGHT,lineHeight:1.7}}>
+      <strong style={{color:YELLOW}}>Goliathon wrote this from your documents. It is not your evidence.</strong> A witness statement must be your own account, in your own words, of what you saw, heard and remember. Use this only as a memory aid: check every sentence, and never sign anything that includes a date, conversation or someone else's intention you don't personally know.
+    </div>
+    {!text?<EmptyState text="Building the draft chronology…"/>:<>
+      {long&&<p style={{margin:"0 0 10px",fontSize:12,color:"#7a96b0"}}>{paras.length} paragraphs, in date order.</p>}
+      <p style={{margin:0,fontSize:13,lineHeight:1.9,color:LIGHT,whiteSpace:"pre-wrap"}}>{(long&&!full?paras.slice(0,2):paras).join("\n\n")}</p>
+      {long&&<button style={{...linkBtn,marginTop:10}} onClick={()=>setFull(!full)}>{full?"Show less ↑":`Read the full draft (${paras.length-2} more paragraphs) →`}</button>}
+    </>}
+  </Panel>);
+}
+
+function ReviewMyAccount({dossier}){
+  const [account,setAccount]=useState("");
+  const [busy,setBusy]=useState(false);
+  const [result,setResult]=useState(null);
+  const run=async()=>{
+    setBusy(true);setResult(null);
+    const prompt=`${buildExistingCaseContext(dossier)}
+
+The person has written their OWN account below, as the basis of a witness statement. It is their evidence, not yours.
+
+YOUR TASK: review it for spelling, grammar, clarity and repetition ONLY.
+- Keep their own words wherever possible.
+- Preserve every qualification and uncertainty exactly (for example "sometime in March", "I think", "I cannot remember").
+- Do NOT add, change or "correct" any fact, date, time, name, amount, conversation, opinion or recollection, even where the documents in the case suggest something different.
+- Do NOT describe anyone's intentions, motives or state of mind unless the person already has, in their own words.
+- Do NOT add argument, legal conclusions or persuasive language. A witness statement says what the witness knows, not what the court should conclude.
+- Where the case documents seem to differ from the account (a date, an amount, a sequence), do not change the account: list it under "checks" so the person can look at it themselves.
+- List EVERY change you make, however small, and flag any change that could alter the meaning.
+
+THE PERSON'S ACCOUNT:
+${account}
+
+Return ONLY valid JSON, with no text before or after it:
+{"revised":"the reviewed account in plain text, same paragraphs, same voice","changes":[{"original":"the exact words changed","revised":"the new words","reason":"spelling / grammar / clarity / repetition","could_change_meaning":false}],"checks":["one short line per point where the case documents seem to differ from the account, naming the evidence item number"],"note":"one sentence: anything the person should know before using this"}
+At most 25 changes.`;
+    try{const p=extractJson(await callClaude([{role:"user",content:prompt}],"Reviewed my own account (spelling and clarity only)"));if(!p||typeof p.revised!=="string")throw new Error("The review came back incomplete. Please try again.");setResult(p);}
+    catch(e){alert("Couldn't review your account just now. Please try again.\n\n"+e.message);}
+    setBusy(false);
+  };
+  const meaningChanges=(result?.changes||[]).filter(c=>c.could_change_meaning);
+  return(<Panel title="Review my account" icon="✍️">
+    <p style={{margin:"0 0 10px",fontSize:12,color:"#a0b4c8",lineHeight:1.7}}>Write what happened in your own words first: what you saw, heard and did, and what you were told by others. Where you don't remember something, say so. Goliathon will then tidy only the spelling, grammar and clarity, keep your uncertainties, and show you every change it made. Nothing here is saved.</p>
+    <textarea value={account} onChange={e=>setAccount(e.target.value)} rows={10} placeholder={"e.g. I remember receiving the letter sometime in March 2024, but I cannot remember the exact date. I phoned the office the following week and was told…"} aria-label="Your own account" style={areaStyle}/>
+    <div style={{display:"flex",justifyContent:"flex-end",marginBottom:result?14:0}}><Btn small onClick={run} disabled={busy||account.trim().length<40}>{busy?"Reviewing…":"Review my account"}</Btn></div>
+    {result&&<div>
+      {result.note&&<p style={{margin:"0 0 10px",fontSize:12,color:LIGHT,lineHeight:1.7}}>{toDisplayText(result.note)}</p>}
+      {meaningChanges.length>0&&<p style={{margin:"0 0 10px",fontSize:12,color:"#e57373",lineHeight:1.6}}><strong>{meaningChanges.length} change{meaningChanges.length!==1?"s":""} could alter what you are saying.</strong> Check those carefully, and keep your original wording if in doubt.</p>}
+      {(result.checks||[]).length>0&&<div style={{background:"#001e3d",border:`1px solid ${BORDER}`,borderRadius:8,padding:"10px 12px",marginBottom:12}}>
+        <div style={{fontSize:10,fontWeight:600,textTransform:"uppercase",letterSpacing:"0.05em",color:"#a0b4c8",marginBottom:6}}>Points to check yourself (not changed)</div>
+        {result.checks.map((c,i)=><p key={i} style={{margin:"0 0 4px",fontSize:12,color:LIGHT,lineHeight:1.6}}>• {toDisplayText(c)}</p>)}
+      </div>}
+      <div style={{fontFamily:"'Poppins', sans-serif",fontWeight:700,fontSize:12,color:YELLOW,letterSpacing:1,textTransform:"uppercase",margin:"4px 0 8px"}}>Every change ({(result.changes||[]).length})</div>
+      {!(result.changes||[]).length?<p style={{margin:"0 0 10px",fontSize:12,color:LIGHT}}>No changes were needed.</p>:result.changes.map((c,i)=>(<div key={i} style={{display:"flex",gap:8,alignItems:"flex-start",fontSize:12,lineHeight:1.6,marginBottom:6,background:"#001e3d",border:`1px solid ${c.could_change_meaning?"#e5737380":BORDER}`,borderRadius:6,padding:"6px 10px"}}>
+        <span style={{flex:1}}><span style={{color:"#a0b4c8",textDecoration:"line-through"}}>{toDisplayText(c.original)}</span> → <span style={{color:YELLOW}}>{toDisplayText(c.revised)}</span><span style={{color:"#7a96b0"}}> · {toDisplayText(c.reason)}</span></span>
+        {c.could_change_meaning&&<Tag color="#e57373">May change meaning</Tag>}
+      </div>))}
+      <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:8,margin:"12px 0 6px"}}>
+        <span style={{fontFamily:"'Poppins', sans-serif",fontWeight:700,fontSize:12,color:YELLOW,letterSpacing:1,textTransform:"uppercase"}}>Your account, tidied</span>
+        <CopyBtn text={toDisplayText(result.revised)}/>
+      </div>
+      <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit, minmax(280px, 1fr))",gap:10}}>
+        <div><div style={fieldLabel}>What you wrote</div><p style={{margin:0,fontSize:12,color:"#a0b4c8",lineHeight:1.7,whiteSpace:"pre-wrap",background:"#001830",padding:12,borderRadius:8,border:"1px solid #1e3a5f"}}>{account}</p></div>
+        <div><div style={fieldLabel}>Tidied</div><p style={{margin:0,fontSize:12,color:LIGHT,lineHeight:1.7,whiteSpace:"pre-wrap",background:"#001830",padding:12,borderRadius:8,border:`1px solid ${YELLOW}40`}}>{toDisplayText(result.revised)}</p></div>
+      </div>
+      <p style={{margin:"10px 0 0",fontSize:11,color:"#a0b4c8",lineHeight:1.6}}>Read every sentence before you sign. In England and Wales, signing a statement of truth without an honest belief that it is true can lead to proceedings for contempt of court; other legal systems have their own rules.</p>
+    </div>}
+  </Panel>);
+}
+
+// ── AI-USE RECORD ────────────────────────────────────────────────────────────
+function AiUseRecord({caseId}){
+  const [tick,setTick]=useState(0);
+  const [limit,setLimit]=useState(15);
+  useEffect(()=>{const f=()=>setTick(t=>t+1);window.addEventListener("goliathon-ai-log",f);return()=>window.removeEventListener("goliathon-ai-log",f);},[]);
+  const log=getAiLog(caseId); // re-read on each render (tick changes on every new entry)
+  void tick;
+  const rows=log.map((e,i)=>({e,i})).reverse();
+  return(<Panel title="Your record of AI use" icon="🧾" action={log.length>0&&<Btn small variant="ghost" onClick={()=>downloadText("Goliathon_AI_use_record.csv",aiLogCsv(caseId))}>↓ CSV</Btn>}>
+    <p style={{margin:"0 0 10px",fontSize:12,color:"#a0b4c8",lineHeight:1.7}}>The judiciary's guidance for people without a lawyer recommends keeping a record of how you used AI. Goliathon records each AI task on this case automatically. Add what you checked, for example "read the original letter". If a court asks whether you used AI, answer truthfully: this record helps. It is kept in this browser only.</p>
+    {!log.length?<EmptyState text="No AI use recorded on this case yet in this browser."/>:<>
+      <div style={{overflowX:"auto"}}><table style={{borderCollapse:"collapse",width:"100%",fontSize:12}}>
+        <thead><tr>{["Date","Model","Task","What I checked"].map(h=><th key={h} style={{textAlign:"left",padding:"4px 8px",borderBottom:`1px solid ${BORDER}`,color:YELLOW,fontWeight:600,whiteSpace:"nowrap"}}>{h}</th>)}</tr></thead>
+        <tbody>{rows.slice(0,limit).map(({e,i})=>(<tr key={i}>
+          <td style={{padding:"4px 8px",borderBottom:`1px solid ${BORDER}`,color:"#a0b4c8",whiteSpace:"nowrap",verticalAlign:"top"}}>{new Date(e.at).toLocaleString("en-GB",{day:"numeric",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit"})}</td>
+          <td style={{padding:"4px 8px",borderBottom:`1px solid ${BORDER}`,color:"#a0b4c8",verticalAlign:"top"}}>{e.model}</td>
+          <td style={{padding:"4px 8px",borderBottom:`1px solid ${BORDER}`,color:LIGHT,verticalAlign:"top"}}>{e.task}</td>
+          <td style={{padding:"4px 8px",borderBottom:`1px solid ${BORDER}`,minWidth:180}}><input defaultValue={e.checks} onBlur={ev=>setAiLogChecks(caseId,i,ev.target.value)} placeholder="Add what you checked…" aria-label={`What I checked for: ${e.task}`} style={{...smallInput,width:"100%",padding:"4px 8px",fontSize:12}}/></td>
+        </tr>))}</tbody>
+      </table></div>
+      {rows.length>limit&&<button style={{...linkBtn,marginTop:8}} onClick={()=>setLimit(limit+30)}>Show {Math.min(30,rows.length-limit)} more of {rows.length-limit} →</button>}
+    </>}
+  </Panel>);
+}
+
+// ── CASE SET-UP ──────────────────────────────────────────────────────────────
+// Where the case is, before where it should go (AEGIS guide, section 3).
+const SETUP_COUNTRIES=["England and Wales","Scotland","Northern Ireland","Other"];
+const SETUP_STAGES=["Gathering evidence, nothing started yet","Complaint made to the organisation","With an ombudsman or regulator","Court or tribunal proceedings started","Hearing date set","Appeal","Finished"];
+const SETUP_ROLES=["Bringing a complaint or claim","Defending a claim against me","Both","Not sure"];
+function setupSummary(s){
+  if(!s)return [];
+  const country=s.country==="Other"?(s.country_other||"Other"):s.country;
+  return [country,s.forum,s.stage,s.role].filter(v=>v&&String(v).trim());
+}
+function CaseSetupEditor({setup,onSave,onCancel}){
+  const [f,setF]=useState({country:"",country_other:"",forum:"",stage:"",role:"",outcome:"",orders:"",...(setup||{})});
+  const set=k=>e=>setF({...f,[k]:e.target.value});
+  const sel=(k,opts,label)=>(<div><label style={fieldLabel}>{label}</label><select value={f[k]} onChange={set(k)} style={{...smallInput,width:"100%",marginBottom:10}}><option value="">Choose…</option>{opts.map(o=><option key={o} value={o}>{o}</option>)}</select></div>);
+  return(<div style={{background:"#001e3d",border:`1px solid ${YELLOW}50`,borderRadius:10,padding:"12px 14px",marginBottom:14}}>
+    <p style={{margin:"0 0 10px",fontSize:12,color:LIGHT,lineHeight:1.6}}>The same events can lead to different claims, in different places, with different deadlines. Tell Goliathon where your case is, and every answer will use the right legal system. Scotland and Northern Ireland have different law and courts from England and Wales.</p>
+    <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit, minmax(220px, 1fr))",gap:"0 12px"}}>
+      {sel("country",SETUP_COUNTRIES,"Which legal system?")}
+      {f.country==="Other"&&<div><label style={fieldLabel}>Which country?</label><input value={f.country_other} onChange={set("country_other")} style={{...smallInput,width:"100%",marginBottom:10}}/></div>}
+      <div><label style={fieldLabel}>Court, tribunal or body</label><input value={f.forum} onChange={set("forum")} placeholder="e.g. Employment Tribunal, a Sheriff Court, the Financial Ombudsman Service" style={{...smallInput,width:"100%",marginBottom:10}}/></div>
+      {sel("stage",SETUP_STAGES,"What stage is it at?")}
+      {sel("role",SETUP_ROLES,"Are you…")}
+    </div>
+    <label style={fieldLabel}>What outcome do you want?</label>
+    <input value={f.outcome} onChange={set("outcome")} placeholder="e.g. compensation for the loss, a correction to my record, an apology" style={{...smallInput,width:"100%",marginBottom:10}}/>
+    <label style={fieldLabel}>Court orders or directions you must follow (with dates)</label>
+    <textarea value={f.orders} onChange={set("orders")} rows={2} placeholder="e.g. Order of 3 March 2026: file my witness statement by 14 April 2026" style={{...areaStyle,marginBottom:10}}/>
+    <div style={{display:"flex",gap:8,justifyContent:"flex-end"}}><Btn small variant="subtle" onClick={onCancel}>Cancel</Btn><Btn small onClick={()=>onSave(f)}>Save set-up</Btn></div>
+  </div>);
+}
+
+// ── DEADLINES ────────────────────────────────────────────────────────────────
+// Deadlines first (AEGIS guide, section 4). AI suggestions arrive unchecked;
+// only the person marks a deadline as checked against the order or rule.
+function daysUntil(iso){if(!/^\d{4}-\d{2}-\d{2}$/.test(iso||""))return null;const d=Date.parse(iso+"T00:00:00Z");const today=Date.parse(new Date().toISOString().slice(0,10)+"T00:00:00Z");return Math.round((d-today)/864e5);}
+function fmtIso(iso){if(!/^\d{4}-\d{2}-\d{2}$/.test(iso||""))return"Date not known";const [y,m,d]=iso.split("-").map(Number);return `${d} ${["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"].at(m-1)} ${y}`;}
+function sortDeadlines(list){return (list||[]).slice().sort((a,b)=>{const x=a.date||"9999",y=b.date||"9999";return x.localeCompare(y);});}
+function dueLabel(n){if(n==null)return null;if(n<0)return{t:`${-n} day${n!==-1?"s":""} ago`,c:"#e57373"};if(n===0)return{t:"today",c:"#e57373"};if(n<=14)return{t:`in ${n} day${n!==1?"s":""}`,c:YELLOW};return{t:`in ${n} days`,c:"#7a96b0"};}
+function deadlinesIcs(list,title){
+  const esc=v=>String(v||"").replace(/\\/g,"\\\\").replace(/;/g,"\\;").replace(/,/g,"\\,").replace(/\r?\n/g,"\\n");
+  const stamp=new Date().toISOString().replace(/[-:]/g,"").slice(0,15)+"Z";
+  const ev=list.filter(d=>/^\d{4}-\d{2}-\d{2}$/.test(d.date||"")).map((d,i)=>{const day=d.date.replace(/-/g,"");const next=new Date(Date.parse(d.date+"T00:00:00Z")+864e5).toISOString().slice(0,10).replace(/-/g,"");return ["BEGIN:VEVENT",`UID:goliathon-${day}-${i}-${Math.abs(hashStr(d.action))}@goliathon.app`,`DTSTAMP:${stamp}`,`DTSTART;VALUE=DATE:${day}`,`DTEND;VALUE=DATE:${next}`,`SUMMARY:${esc("Deadline: "+d.action)}`,`DESCRIPTION:${esc(`${title}\nRule or order: ${d.rule||"not recorded"}\nChecked against the original: ${d.checked?"yes":"NO - check it"}`)}`,"END:VEVENT"].join("\r\n");});
+  return ["BEGIN:VCALENDAR","VERSION:2.0","PRODID:-//Get SAFE//Goliathon//EN",...ev,"END:VCALENDAR"].join("\r\n");
+}
+function hashStr(s){let h=0;for(const ch of String(s||""))h=(h*31+ch.charCodeAt(0))|0;return h;}
+
+function DeadlinesView({dossier,onSave,readOnly}){
+  const list=sortDeadlines(dossier.deadlines);
+  const [busy,setBusy]=useState(false);
+  const [missing,setMissing]=useState("");
+  const [draft,setDraft]=useState({action:"",date:"",rule:""});
+  const save=next=>onSave(next);
+  const add=()=>{if(!draft.action.trim())return;save([...(dossier.deadlines||[]),{id:"d"+Date.now(),action:draft.action.trim(),date:draft.date,rule:draft.rule.trim(),trigger:"",how:"",checked:false,source:"me"}]);setDraft({action:"",date:"",rule:""});};
+  const update=(id,patch)=>save((dossier.deadlines||[]).map(d=>d.id===id?{...d,...patch}:d));
+  const remove=id=>save((dossier.deadlines||[]).filter(d=>d.id!==id));
+  const suggest=async()=>{
+    setBusy(true);setMissing("");
+    const prompt=`${buildExistingCaseContext(dossier)}
+
+Identify every deadline that may apply to this case now or soon: for starting a claim, responding, filing or serving documents, complying with an order, complaining to an ombudsman, or appealing. Use the case set-up, any court orders and the evidence. For each one, give the event that starts time running, the rule, order or legislation that governs it, and how the date is calculated. Distinguish filing from service. A complaint to an organisation or ombudsman does not necessarily stop a legal time limit running: say so where relevant.
+Never present a date as confirmed. Give an ISO date (YYYY-MM-DD) only when it can be calculated from a date in the evidence or set-up; otherwise null. If the legal system is not stated, say so in "missing" and do not assume England and Wales.
+
+Return ONLY valid JSON, with no text before or after it:
+{"deadlines":[{"action":"what must be done, in a few words","date":"YYYY-MM-DD or null","trigger":"the event that starts time running","rule":"the rule, order or legislation that governs it","how":"one sentence on how the date is calculated, showing the calculation"}],"missing":"one or two sentences: what information is missing that would change these deadlines"}
+At most 8 deadlines, most urgent first.`;
+    try{
+      const p=extractJson(await callClaude([{role:"user",content:prompt}],"Suggested possible deadlines"));
+      if(!p||!Array.isArray(p.deadlines))throw new Error("The answer came back incomplete. Please try again.");
+      const existing=dossier.deadlines||[];
+      const key=d=>(String(d.action||"").toLowerCase().slice(0,40))+"|"+(d.date||"");
+      const have=new Set(existing.map(key));
+      const fresh=p.deadlines.map((d,i)=>({id:"a"+Date.now()+"-"+i,action:toDisplayText(d.action)||"Deadline",date:/^\d{4}-\d{2}-\d{2}$/.test(d.date||"")?d.date:"",trigger:toDisplayText(d.trigger),rule:toDisplayText(d.rule),how:toDisplayText(d.how),checked:false,source:"ai"})).filter(d=>!have.has(key(d)));
+      save([...existing,...fresh]);
+      setMissing(toDisplayText(p.missing));
+    }catch(e){alert("Couldn't suggest deadlines just now. Please try again.\n\n"+e.message);}
+    setBusy(false);
+  };
+  return(<Panel title="Deadlines" icon="⏰" action={<div style={{display:"flex",gap:6}}>{list.some(d=>d.date)&&<Btn small variant="ghost" onClick={()=>downloadText("Goliathon_deadlines.ics",deadlinesIcs(list,dossier.case_title||"Goliathon case"))}>📅 Calendar</Btn>}<Btn small variant="ghost" onClick={()=>downloadPdf("deadlines",dossier)}>↓</Btn>{!readOnly&&<Btn small variant="ghost" disabled={busy} onClick={suggest}>{busy?"Looking…":"Suggest deadlines"}</Btn>}</div>}>
+    <p style={{margin:"0 0 10px",fontSize:12,color:"#a0b4c8",lineHeight:1.7}}>A strong case can be lost by missing a deadline. Goliathon's suggestions start <strong style={{color:YELLOW}}>unchecked</strong>: read the original order, rule or letter yourself, then tick each one. Keep them in a calendar you control too; Goliathon doesn't send reminders. If a deadline may be very close, get help now rather than polishing documents.</p>
+    {!setupSummary(dossier.case_setup).length&&<p style={{margin:"0 0 10px",fontSize:12,color:YELLOW}}>Complete the case set-up first (in Case at a glance): deadlines depend on where your case is.</p>}
+    {missing&&<p style={{margin:"0 0 10px",fontSize:12,color:LIGHT,fontStyle:"italic"}}>Missing information: {missing}</p>}
+    {!list.length?<EmptyState text="No deadlines recorded yet."/>:list.map(d=>{const n=daysUntil(d.date);const due=dueLabel(n);return(<div key={d.id} style={{background:"#001e3d",border:`1px solid ${d.checked?BORDER:YELLOW+"50"}`,borderRadius:8,padding:"10px 12px",marginBottom:8}}>
+      <div style={{display:"flex",alignItems:"flex-start",gap:10}}>
+        <div style={{minWidth:96,flexShrink:0}}>
+          <div style={{fontFamily:"'Poppins', sans-serif",fontWeight:700,fontSize:12,color:WHITE}}>{fmtIso(d.date)}</div>
+          {due&&<div style={{fontSize:11,color:due.c,fontWeight:600}}>{due.t}</div>}
+        </div>
+        <div style={{flex:1,minWidth:0}}>
+          <div style={{fontSize:13,color:WHITE,fontWeight:600,lineHeight:1.5}}>{d.action}</div>
+          {d.rule&&<div style={{fontSize:12,color:LIGHT,lineHeight:1.6}}><span style={{color:"#a0b4c8"}}>Rule or order: </span>{d.rule}</div>}
+          {d.trigger&&<div style={{fontSize:11,color:"#a0b4c8",lineHeight:1.6}}>Starts from: {d.trigger}</div>}
+          {d.how&&<div style={{fontSize:11,color:"#a0b4c8",lineHeight:1.6}}>How it's worked out: {d.how}</div>}
+          <div style={{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap",marginTop:6}}>
+            <Tag color={d.source==="ai"?"#7a96b0":YELLOW}>{d.source==="ai"?"Suggested by Goliathon":"Added by you"}</Tag>
+            {readOnly?<Tag color={d.checked?"#7e9e82":"#e57373"}>{d.checked?"Checked":"Not yet checked"}</Tag>:
+              <label style={{display:"flex",alignItems:"center",gap:6,fontSize:12,color:d.checked?"#7e9e82":YELLOW,cursor:"pointer"}}><input type="checkbox" checked={!!d.checked} onChange={e=>update(d.id,{checked:e.target.checked})}/>{d.checked?"I've checked this against the original":"Not yet checked against the original"}</label>}
+            {!readOnly&&!/^\d{4}-\d{2}-\d{2}$/.test(d.date||"")&&<input type="date" aria-label={`Set a date for ${d.action}`} onChange={e=>update(d.id,{date:e.target.value})} style={{...smallInput,padding:"3px 6px",fontSize:11}}/>}
+          </div>
+        </div>
+        {!readOnly&&<button onClick={()=>remove(d.id)} aria-label={`Remove ${d.action}`} style={tinyBtn}>✕</button>}
+      </div>
+    </div>);})}
+    {!readOnly&&<div style={{display:"flex",gap:8,flexWrap:"wrap",marginTop:8}}>
+      <input value={draft.action} onChange={e=>setDraft({...draft,action:e.target.value})} placeholder="Add a deadline: what must be done" aria-label="Deadline: what must be done" style={{...smallInput,flex:2,minWidth:180}}/>
+      <input type="date" value={draft.date} onChange={e=>setDraft({...draft,date:e.target.value})} aria-label="Deadline date" style={smallInput}/>
+      <input value={draft.rule} onChange={e=>setDraft({...draft,rule:e.target.value})} placeholder="Order or rule" aria-label="Order or rule" style={{...smallInput,flex:1,minWidth:140}}/>
+      <Btn small onClick={add} disabled={!draft.action.trim()}>Add</Btn>
+    </div>}
+  </Panel>);
+}
+
+function CaseView({dossier,readOnly,chat,caseId,onRefreshOverview,refreshingOverview,onEditWitness,onEditTimeline,onEditEvidence,onMoveEvidence,onSaveAllegations,onSaveCaseSetup,onSaveDeadlines}){
   const [tab,setTab]=useState("summary");
   const tabsRef=useRef(null);
   const go=id=>{setTab(id);setTimeout(()=>tabsRef.current?.scrollIntoView({behavior:"smooth",block:"start"}),0);};
@@ -1419,24 +1688,26 @@ function CaseView({dossier,readOnly,chat,onRefreshOverview,refreshingOverview,on
     (!readOnly||dossier.allegations)?{id:"allegations",label:"Allegations",count:dossier.allegations?.items?.length}:null,
     {id:"timeline",label:"Timeline",count:(dossier.timeline||[]).length},
     {id:"evidence",label:"Evidence",count:(dossier.evidence||[]).length},
-    {id:"statement",label:"Statement"},
+    {id:"statement",label:"Your account"},
     (!readOnly||dossier.burden_of_proof_letter)?{id:"letters",label:"Letters"}:null,
     chat?{id:"chat",label:"Chat"}:null,
   ].filter(Boolean);
   const active=tabs.some(t=>t.id===tab)?tab:"summary";
   return(<div>
-    <CaseAtAGlance dossier={dossier} onSeeAll={()=>go("summary")} onOpenAllegations={()=>go("allegations")} onRefreshOverview={readOnly?null:onRefreshOverview} refreshingOverview={refreshingOverview}/>
+    <CaseAtAGlance dossier={dossier} onSeeAll={()=>go("summary")} onOpenAllegations={()=>go("allegations")} onRefreshOverview={readOnly?null:onRefreshOverview} refreshingOverview={refreshingOverview} onSaveCaseSetup={readOnly?null:onSaveCaseSetup}/>
     <div ref={tabsRef} style={{scrollMarginTop:0}}/>
     <CaseTabs tabs={tabs} active={active} onChange={go}/>
     {active==="summary"&&<>
+      {(!readOnly||(dossier.deadlines||[]).length>0)&&<DeadlinesView dossier={dossier} readOnly={readOnly||!onSaveDeadlines} onSave={onSaveDeadlines}/>}
       <TextPanel title="Next Steps" icon="📌" text={dossier.next_steps} cleanNums download={()=>downloadPdf("nextsteps",dossier)} emptyText="Next steps will appear here…"/>
       <TextPanel title="Key Questions in This Case" icon="❓" text={dossier.key_questions} cleanNums disclaimer download={()=>downloadPdf("keyquestions",dossier)} emptyText="Key questions will appear as you add evidence."/>
       <TextPanel title="Decision-Maker Summary" icon="⚖️" text={dossier.decision_summary} disclaimer download={()=>downloadPdf("decisionsummary",dossier)} emptyText="Decision-Maker Summary will appear after you add evidence. This is the one-page view for a judge, ombudsman, or regulator."/>
       {dossier.institution_response&&<TextPanel title="The Strongest Answer to Your Case" icon="⚔️" text={dossier.institution_response} disclaimer intro={<p style={{margin:"0 0 8px",fontSize:12,color:"#a0b4c8",lineHeight:1.6}}>Based strictly on the evidence filed so far. This identifies the strongest argument the evidence currently supports, what the evidence contradicts, and where no conclusion can yet be drawn. Check it against the actual response when it arrives.</p>}/>}
+      {!readOnly&&caseId&&<AiUseRecord caseId={caseId}/>}
     </>}
     {active==="timeline"&&<TimelineView dossier={dossier} onEdit={readOnly?null:onEditTimeline}/>}
     {active==="evidence"&&<EvidenceView dossier={dossier} onEdit={readOnly?null:onEditEvidence} onMove={readOnly?null:onMoveEvidence}/>}
-    {active==="statement"&&<StatementView dossier={dossier} onEdit={readOnly?null:onEditWitness}/>}
+    {active==="statement"&&<>{!readOnly&&<ReviewMyAccount dossier={dossier}/>}<StatementView dossier={dossier} onEdit={readOnly?null:onEditWitness}/></>}
     {active==="allegations"&&<AllegationsView dossier={dossier} readOnly={readOnly||!onSaveAllegations} onSave={onSaveAllegations}/>}
     {active==="letters"&&!readOnly&&<><LetterCheck dossier={dossier}/><BriefBuilder dossier={dossier}/></>}
     {active==="letters"&&dossier.burden_of_proof_letter&&<Panel title="Burden of Proof Challenge Letter" icon="✉️" action={<Btn small variant="ghost" onClick={()=>downloadText("Challenge_Letter.txt",dossier.burden_of_proof_letter)}>↓</Btn>}><p style={{margin:"0 0 10px",fontSize:12,color:"#a0b4c8",lineHeight:1.6}}>This letter asks the claimant to prove their case before you are required to respond. Review, adapt if needed, then send by recorded post or email with read receipt.</p><p style={{margin:0,fontSize:13,lineHeight:1.8,color:LIGHT,whiteSpace:"pre-wrap",background:"#001830",padding:12,borderRadius:8,border:"1px solid #1e3a5f"}}>{dossier.burden_of_proof_letter}</p></Panel>}
@@ -1488,6 +1759,7 @@ export default function GoliathonApp(){
   const [activeId,setActiveIdState]=useState(()=>{const id=getActiveId();const s=loadCases();return s.find(c=>c.id===id)?id:s[0]?.id;});
   const setActiveId=useCallback((id)=>{setActiveIdState(id);try{localStorage.setItem(LS_ACTIVE,id);}catch{}},[]);
   const activeCase=cases.find(c=>c.id===activeId)||cases[0];
+  setAiLogCase(activeCase?.id); // AI calls are recorded against the case on screen
   const dossier=activeCase?.dossier||null;
   const shareId=activeCase?.shareId||genId();
   const [processing,setProcessing]=useState(false);
@@ -1561,8 +1833,7 @@ export default function GoliathonApp(){
     const newDossier=incoming&&Array.isArray(incoming.timeline)?{...incoming,timeline:sortTimeline(incoming.timeline)}:incoming;
     const updated=cases.map(c=>c.id===activeId?{...c,dossier:newDossier,title:newDossier.case_title||c.title}:c);
     updateCases(updated);setSaved(false);setSaveFailed(false);
-    // allegations stay in this browser until the dossiers table has a column for them.
-    const {burden_of_proof_letter:_bpl,allegations:_al,...dossierForDb}=newDossier;
+    const {burden_of_proof_letter:_bpl,...dossierForDb}=newDossier;
     try{await saveDossierToDb({...dossierForDb,share_id:shareId},isSavedRef.current);isSavedRef.current=true;setSaved(true);}
     catch(e){console.error("Save error:",e);setSaveFailed(true);}
   },[cases,activeId,shareId,updateCases]);
@@ -1723,9 +1994,9 @@ export default function GoliathonApp(){
         text=await callClaude([{role:'user',content:[
           isImg?{type:'image',source:{type:'base64',media_type:fileMediaType,data:fileContent}}:{type:'document',source:{type:'base64',media_type:'application/pdf',data:fileContent}},
           {type:'text',text:'This is a legal claim or threat document received by the user.\n\nAdditional context:\n'+contextLines+'\n\n'+instructions}
-        ]}]);
+        ]}],"Analysed a legal claim or threat");
       } else {
-        text=await callClaude([{role:'user',content:'A person has received a legal claim or threat.\n\nAll available information:\n'+contextLines+'\n\n'+instructions}]);
+        text=await callClaude([{role:'user',content:'A person has received a legal claim or threat.\n\nAll available information:\n'+contextLines+'\n\n'+instructions}],"Analysed a legal claim or threat");
       }
 
       const parsed=extractJson(text);
@@ -1775,7 +2046,7 @@ export default function GoliathonApp(){
       }
       skipped.forEach(sk=>{const name=typeof sk==="string"?sk:sk.filename;const reason=typeof sk==="string"?"it could not be included with this email.":sk.reason;attachments.push({filename:name,title:name,summary:"Not read: "+reason,not_read:true});});
       setProcessingMsg("Analysing the message and its attachments together…");
-      const response=await callClaude([{role:"user",content:bundleMessageText({text,title,date,attachments})+buildEvidencePrompt(dossier)}]);
+      const response=await callClaude([{role:"user",content:bundleMessageText({text,title,date,attachments})+buildEvidencePrompt(dossier)}],`Analysed an email with ${attachments.length} attachment${attachments.length!==1?"s":""}: ${title||"untitled"}`);
       const parsed=extractJson(response);
       if(!parsed||!parsed.evidence_item)throw new Error("The analysis came back incomplete. Please try again.");
       parsed.evidence_item={...parsed.evidence_item,attachments};
@@ -1797,7 +2068,7 @@ export default function GoliathonApp(){
       else{userMessage={role:"user",content:`Analyse this evidence. ${isUrl?"Source URL: "+filename:"Filename: "+filename}\n\nContent:\n${content}`};}
       setProcessingMsg("Analysing evidence…");
       const prompt=buildEvidencePrompt(dossier);
-      const response=await callClaude([{...userMessage,content:typeof userMessage.content==="string"?userMessage.content+prompt:[...(Array.isArray(userMessage.content)?userMessage.content:[userMessage.content]),{type:"text",text:prompt}]}]);
+      const response=await callClaude([{...userMessage,content:typeof userMessage.content==="string"?userMessage.content+prompt:[...(Array.isArray(userMessage.content)?userMessage.content:[userMessage.content]),{type:"text",text:prompt}]}],"Analysed evidence: "+filename);
       const parsed=extractJson(response);
       setProcessingMsg("Updating dossier…");
       const current=dossier||{evidence:[],timeline:[],witness_statement:"",overview:"",next_steps:""};
@@ -1825,6 +2096,7 @@ export default function GoliathonApp(){
       const res=await fetch("/api/process-large-file",{method:"POST",headers:aiHeaders({"Content-Type":"application/json"}),body:JSON.stringify({storagePath,mediaType:'application/pdf',promptText})});
       const data=await res.json();
       if(data.error){notifyAiError(data);throw new Error(data.error);}
+      logAiUse("Analysed evidence: "+file.name,data.model);
       const response=data.content?.[0]?.text||"";
       const parsed=extractJson(response);
       setProcessingMsg("Updating dossier…");
@@ -1951,7 +2223,7 @@ export default function GoliathonApp(){
           {dossier&&<Btn small variant="subtle" onClick={handleReset}>↺ Reset</Btn>}
           {dossier&&<Btn small danger onClick={handleDeleteDossier}>🗑 Delete</Btn>}
           {dossier&&<Btn small variant="ghost" onClick={async()=>{
-            try{const {burden_of_proof_letter:_bpl,allegations:_al,...dForDb}=dossier;await saveDossierToDb({...dForDb,share_id:shareId},isSavedRef.current);isSavedRef.current=true;setSaved(true);setSaveFailed(false);setShowShare(true);}
+            try{const {burden_of_proof_letter:_bpl,...dForDb}=dossier;await saveDossierToDb({...dForDb,share_id:shareId},isSavedRef.current);isSavedRef.current=true;setSaved(true);setSaveFailed(false);setShowShare(true);}
             catch(e){setSaveFailed(true);alert("Could not save to the cloud before sharing. Please check your connection and try again.\n\n"+e.message);}
           }}>🔗 Share</Btn>}
           {dossier&&<Btn small onClick={()=>setShowDownload(true)}>↓ Download</Btn>}
@@ -2115,7 +2387,10 @@ export default function GoliathonApp(){
         onEditWitness={()=>setEditingWitness(true)} onEditTimeline={i=>setEditingTimeline(i)}
         onEditEvidence={ri=>setEditingEvidence(ri)} onMoveEvidence={handleMoveEvidence}
         onSaveAllegations={al=>updateDossier({...dossier,allegations:al})}
-        chat={saved?<CaseChat caseId={shareId}/>:<p style={{margin:0,fontSize:12,color:"#7a96b0",lineHeight:1.7}}>Save this case to start chatting with it.</p>}/>}
+        onSaveCaseSetup={cs=>updateDossier({...dossier,case_setup:cs})}
+        onSaveDeadlines={dl=>updateDossier({...dossier,deadlines:dl})}
+        caseId={activeId}
+        chat={saved?<CaseChat caseId={shareId} caseSetup={dossier.case_setup}/>:<p style={{margin:0,fontSize:12,color:"#7a96b0",lineHeight:1.7}}>Save this case to start chatting with it.</p>}/>}
     </div>
 
     <div style={{borderTop:`1px solid ${BORDER}`,padding:"14px 20px",textAlign:"center",marginTop:20}}>

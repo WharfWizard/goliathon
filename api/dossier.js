@@ -1,19 +1,17 @@
-import { createClient } from '@supabase/supabase-js';
+import { serverDb } from '../lib/db.js';
+import { originAllowed } from '../lib/ai-key.js';
 
 export default async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-  if (req.method === 'OPTIONS') return res.status(200).end();
-
-  if (!process.env.SUPABASE_URL || !process.env.SUPABASE_ANON_KEY) {
-    return res.status(500).json({ error: 'Missing Supabase environment variables' });
+  // No cross-site access: Goliathon's own pages are on the same site, so they
+  // need no CORS headers. Changes and deletions are accepted only from
+  // Goliathon's own pages.
+  if (req.method === 'OPTIONS') return res.status(204).end();
+  if (req.method !== 'GET' && !originAllowed(req)) {
+    return res.status(403).json({ error: 'Not allowed' });
   }
 
-  const supabase = createClient(
-    process.env.SUPABASE_URL,
-    process.env.SUPABASE_ANON_KEY
-  );
+  const supabase = serverDb();
+  if (!supabase) return res.status(500).json({ error: 'Missing Supabase environment variables' });
 
   if (req.method === 'GET') {
     const { share_id } = req.query;

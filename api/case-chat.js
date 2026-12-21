@@ -1,4 +1,4 @@
-import { createClient } from '@supabase/supabase-js';
+import { serverDb } from '../lib/db.js';
 import { originAllowed, resolveKey, describeAnthropicError } from '../lib/ai-key.js';
 
 // How many prior messages (user + assistant combined) to resend as context
@@ -31,11 +31,8 @@ const MAX_MESSAGES_PER_CASE_PER_DAY = 30;
 // Uses raw fetch() against the Anthropic API directly, matching the pattern
 // already used in api/claude.js - no @anthropic-ai/sdk dependency needed.
 export default async function handler(req, res) {
-  if (!process.env.SUPABASE_URL || !process.env.SUPABASE_ANON_KEY) {
-    return res.status(500).json({ error: 'Missing required environment variables' });
-  }
-
-  const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_ANON_KEY);
+  const supabase = serverDb();
+  if (!supabase) return res.status(500).json({ error: 'Missing required environment variables' });
 
   // --- GET: load existing chat history for a case, so the chat panel can
   // show past messages again after a refresh or reopen. ---
@@ -56,6 +53,7 @@ export default async function handler(req, res) {
   // --- DELETE: remove one specific message. Requires both id and caseId to
   // match, so a message can't be deleted by guessing an id alone. ---
   if (req.method === 'DELETE') {
+    if (!originAllowed(req)) return res.status(403).json({ error: 'Not allowed' });
     const { caseId, messageId } = req.body || {};
     if (!caseId || !messageId) {
       return res.status(400).json({ error: 'caseId and messageId are required' });

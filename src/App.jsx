@@ -4,6 +4,7 @@ import OwnKeyPanel from "./components/OwnKeyPanel";
 import FormattedText,{InlineText} from "./components/FormattedText";
 import {logAiUse,setAiLogCase,getAiLog,setAiLogChecks,aiLogCsv} from "./lib/aiLog";
 import { aiHeaders, notifyAiError } from "./lib/userKey";
+import { setOwnerKey, ownerHeaders, newOwnerKey } from "./lib/owner";
 import { createClient } from "@supabase/supabase-js";
 
 if (!document.getElementById("goliathon-fonts")) {
@@ -25,13 +26,14 @@ const OPTIONAL_DB_FIELDS=["allegations","case_setup","deadlines"];
 let dbHasOptionalFields=null; // null = not yet known this session
 async function sendDossier(payload,isUpdate){
   if(isUpdate){
-    const r=await fetch("/api/dossier",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+    const r=await fetch("/api/dossier",{method:"PUT",headers:ownerHeaders({"Content-Type":"application/json"}),body:JSON.stringify(payload)});
     const d=await r.json().catch(()=>({error:"Unreadable reply from the server"}));
     if(r.ok&&!d.error)return d;
+    if(d.code==="not_owner"){const err=new Error(d.error);err.code=d.code;throw err;}
   }
-  const r=await fetch("/api/dossier",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+  const r=await fetch("/api/dossier",{method:"POST",headers:ownerHeaders({"Content-Type":"application/json"}),body:JSON.stringify(payload)});
   const d=await r.json().catch(()=>({error:"Unreadable reply from the server"}));
-  if(!r.ok||d.error)throw new Error(d.error||("Save failed ("+r.status+")"));
+  if(!r.ok||d.error){const err=new Error(d.error||("Save failed ("+r.status+")"));err.code=d.code;throw err;}
   return d;
 }
 // Throws when the save fails, so the page can say so instead of showing "Saved".
@@ -44,8 +46,10 @@ async function saveDossierToDb(payload,isUpdate){
     throw e;
   }
 }
-async function loadDossierFromDb(id){const r=await fetch(`/api/dossier?share_id=${id}`);if(!r.ok)return null;return r.json();}
-async function deleteDossierFromDb(id){const r=await fetch("/api/dossier",{method:"DELETE",headers:{"Content-Type":"application/json"},body:JSON.stringify({share_id:id})});return r.ok;}
+async function loadDossierFromDb(id,asOwner){const r=await fetch(`/api/dossier?share_id=${encodeURIComponent(id)}`,asOwner?{headers:ownerHeaders()}:undefined);if(!r.ok)return null;return r.json();}
+// Switch the share link on or off (owner only).
+async function setSharing(id,on){const r=await fetch("/api/dossier",{method:"PUT",headers:ownerHeaders({"Content-Type":"application/json"}),body:JSON.stringify({share_id:id,share_enabled:on})});const d=await r.json().catch(()=>({}));if(!r.ok||d.error)throw new Error(d.error||("error "+r.status));return d;}
+async function deleteDossierFromDb(id){const r=await fetch("/api/dossier",{method:"DELETE",headers:ownerHeaders({"Content-Type":"application/json"}),body:JSON.stringify({share_id:id})});return r.ok;}
 
 // LocalStorage
 const LS_CASES="goliathon_cases_v3",LS_ACTIVE="goliathon_active_v3",LS_WELCOMED="goliathon_welcomed";
@@ -784,7 +788,7 @@ function AboutSections(){
       <h3 style={h}>Your privacy</h3>
       <ul style={list}>
         <li>No account is needed. We do not use tracking cookies or advertising, and we do not sell data.</li>
-        <li>Your dossier is saved under a random ID that is not linked to your identity. Your evidence and chat messages are sent to Claude (Anthropic) to produce the analysis.</li>
+        <li>We don't ask for your name, but the documents you add may identify you. Your evidence and chat messages are sent to Claude (Anthropic) to produce the analysis.</li>
         <li>You can ask us to delete your dossier at any time.</li>
       </ul>
       <p style={p}><a href="/privacy" target="_blank" rel="noopener noreferrer" style={link}>Read the full privacy notice</a></p>
@@ -1052,16 +1056,47 @@ Always reply with ONLY valid JSON, no preamble, explanation or markdown:
   </div>);
 }
 
+// Where to get help now. Kept short on purpose. Numbers checked against the
+// services' own websites before release; check again at each review.
+function SupportPanel({onClose}){
+  useEffect(()=>{const k=e=>{if(e.key==="Escape")onClose();};window.addEventListener("keydown",k);return()=>window.removeEventListener("keydown",k);},[onClose]);
+  const row=(t,d)=>(<li style={{marginBottom:12}}><div style={{color:WHITE,fontWeight:700,fontSize:14}}>{t}</div><div style={{color:"#b8cadb",fontSize:13,lineHeight:1.6}}>{d}</div></li>);
+  return(<div onClick={onClose} style={{position:"fixed",inset:0,background:"#000000cc",display:"flex",alignItems:"center",justifyContent:"center",zIndex:1000}}>
+    <div role="dialog" aria-modal="true" aria-labelledby="support-title" onClick={e=>e.stopPropagation()} style={{background:PANEL,border:`1px solid ${BORDER}`,borderRadius:16,padding:28,maxWidth:480,width:"92%",maxHeight:"90vh",overflowY:"auto"}}>
+      <h3 id="support-title" style={{margin:"0 0 8px",fontFamily:"'Poppins', sans-serif",color:WHITE,fontSize:19}}>You don't have to do this alone</h3>
+      <p style={{margin:"0 0 16px",color:"#b8cadb",fontSize:13,lineHeight:1.7}}>Dealing with an institution can be exhausting. If it's all feeling like too much, please reach out. Asking for help is a sign of strength.</p>
+      <ul style={{listStyle:"none",padding:0,margin:0}}>
+        {row("If you or someone else is in danger now","Call 999.")}
+        {row("Samaritans, any time, day or night","Call 116 123, free. Or visit samaritans.org.")}
+        {row("Free advice on debt, money, housing or the law","Citizens Advice: citizensadvice.org.uk")}
+        {row("A court date or deadline in the next 14 days","Don't wait for Goliathon. Contact an adviser today and tell them the date first.")}
+      </ul>
+      <div style={{marginTop:8}}><Btn onClick={onClose} fullWidth>Close</Btn></div>
+    </div>
+  </div>);
+}
+
 function ShareModal({shareId,onClose}){
   const url=`${window.location.origin}/dossier/${shareId}`;
   const [copied,setCopied]=useState(false);
+  const [on,setOn]=useState(null); // null = checking
+  const [busy,setBusy]=useState(false);
+  const [err,setErr]=useState("");
+  useEffect(()=>{let c=false;loadDossierFromDb(shareId,true).then(d=>{if(!c)setOn(d?d.share_enabled!==false:true);}).catch(()=>{if(!c)setOn(true);});return()=>{c=true;};},[shareId]);
   const copy=()=>{navigator.clipboard.writeText(url);setCopied(true);setTimeout(()=>setCopied(false),2000);};
+  const toggle=async()=>{setBusy(true);setErr("");try{await setSharing(shareId,!on);setOn(!on);}catch(e){setErr("That didn't work: "+e.message);}setBusy(false);};
   return(<div style={{position:"fixed",inset:0,background:"#000000cc",display:"flex",alignItems:"center",justifyContent:"center",zIndex:1000}}>
-    <div style={{background:PANEL,border:`1px solid ${BORDER}`,borderRadius:16,padding:32,maxWidth:460,width:"90%"}}>
-      <div style={{textAlign:"center",marginBottom:20}}><div style={{fontSize:36,marginBottom:10}}>🔗</div><h3 style={{margin:0,fontFamily:"'Poppins', sans-serif",color:WHITE,fontSize:19,fontWeight:700}}>Share Your Dossier</h3><p style={{color:"#7a96b0",fontSize:13,margin:"8px 0 0",lineHeight:1.6}}>Anyone with this link can view your dossier in read-only mode. Only share with people you trust.</p></div>
-      <div style={{background:"#001e3d",border:`1px solid ${BORDER}`,borderRadius:8,padding:"10px 14px",marginBottom:14,wordBreak:"break-all",fontSize:13,color:YELLOW,fontFamily:"monospace"}}>{url}</div>
-      <div style={{display:"flex",gap:8}}><Btn onClick={copy} fullWidth>{copied?"✓ Copied!":"Copy Link"}</Btn><Btn variant="subtle" onClick={onClose}>Close</Btn></div>
-      <p style={{margin:"14px 0 0",fontSize:11,color:"#5a7a96",textAlign:"center"}}>This link always shows the latest version of your dossier.</p>
+    <div role="dialog" aria-modal="true" aria-labelledby="share-title" style={{background:PANEL,border:`1px solid ${BORDER}`,borderRadius:16,padding:32,maxWidth:460,width:"90%"}}>
+      <div style={{textAlign:"center",marginBottom:20}}><div style={{fontSize:36,marginBottom:10}}>🔗</div><h3 id="share-title" style={{margin:0,fontFamily:"'Poppins', sans-serif",color:WHITE,fontSize:19,fontWeight:700}}>Share Your Dossier</h3><p style={{color:"#9fb6cc",fontSize:13,margin:"8px 0 0",lineHeight:1.6}}>Anyone with this link can read your dossier. They can't change or delete it, or use its chat. Share it only with people you trust, and switch it off when they no longer need it.</p></div>
+      {on===false?<div style={{background:"#2a1a1a",border:"1px solid #7a3a3a",borderRadius:8,padding:"10px 14px",marginBottom:14,fontSize:13,color:"#f3c0c0",lineHeight:1.6}}>Sharing is switched off. Anyone opening the link will see that the case isn't available.</div>
+      :<div style={{background:"#001e3d",border:`1px solid ${BORDER}`,borderRadius:8,padding:"10px 14px",marginBottom:14,wordBreak:"break-all",fontSize:13,color:YELLOW,fontFamily:"monospace"}}>{url}</div>}
+      <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+        {on!==false&&<Btn onClick={copy} fullWidth>{copied?"✓ Copied!":"Copy Link"}</Btn>}
+        <Btn variant="subtle" onClick={toggle} disabled={busy||on===null}>{on===null?"Checking…":busy?"Please wait…":on?"Switch link off":"Switch link on"}</Btn>
+        <Btn variant="subtle" onClick={onClose}>Close</Btn>
+      </div>
+      {err&&<p role="alert" style={{margin:"12px 0 0",fontSize:12,color:"#f3a0a0"}}>{err}</p>}
+      <p style={{margin:"14px 0 0",fontSize:12,color:"#8aa4bc",textAlign:"center",lineHeight:1.6}}>While it's on, the link shows the latest version of your dossier.</p>
     </div>
   </div>);
 }
@@ -1744,10 +1779,10 @@ function PrivacyPage({onBack}){
   const sections=[
     {title:"Your privacy matters",body:"Get SAFE exists to support people harmed by financial exploitation. We treat your information with care, respect, and confidentiality."},
     {title:"Who we are",body:"Get SAFE is fiscally hosted by the Academy of Life Planning Limited (AoLP), the legal data controller. Your data is used only for Get SAFE purposes.",contact:true},
-    {title:"What Goliathon collects",bullets:["Dossier content stored in Supabase to enable the shareable link, identified by a random ID with no link to your identity.","No account required. We do not collect your name or email unless you include it in uploaded documents.","Camera scan images are sent to AI for analysis only — not stored by Goliathon.","Basic website data may be collected by Vercel and Supabase for operations.","Chat messages you send in Chat With This Case are stored with your dossier in Supabase. You can delete individual messages in the chat.","PDF files larger than 2.5MB are uploaded to secure file storage (Supabase) so they can be processed, and are kept there until deleted. They can be removed on request.","We do not use tracking cookies, advertising, or sell data."]},
-    {title:"How your dossier is stored",body:"Your dossier is saved to Supabase automatically each time you add evidence, under a unique random ID. No personal identity is linked. If you click Share Dossier, anyone with that link can view it. Request deletion by emailing us with your share link."},
+    {title:"What Goliathon collects",bullets:["Dossier content stored in Supabase to enable the shareable link and case chat, under a random ID. We don't ask for your name, but the documents you add may identify you.","No account required. We do not collect your name or email unless you include it in uploaded documents.","Camera scan images are sent to AI for analysis only — not stored by Goliathon.","Basic website data may be collected by Vercel and Supabase for operations.","Chat messages you send in Chat With This Case are stored with your dossier in Supabase. You can delete individual messages in the chat.","PDF files larger than 2.5MB are uploaded to private file storage (Supabase) so they can be read, and are deleted from storage as soon as they have been read. Keep your originals: Goliathon is not a store for them.","We do not use tracking cookies, advertising, or sell data."]},
+    {title:"How your dossier is stored",body:"Your dossier is saved to Supabase each time you add evidence, under a random ID. Only Goliathon's own server can reach the database. The device you create a case on holds a private key for it (also kept in your saved case file), and only that key can change or delete the case or use its chat. If you click Share, anyone with that link can read your dossier, but cannot change or delete it. You can switch the link off at any time from the Share window. Deleting the case from the app removes the online copy, its chat messages and any stored files. If you need help, email us, but please don't send your share link."},
     {title:"Sensitive documents: medical records and legal advice",body:"Two kinds of document carry more risk than the rest. While we finish some security improvements, we suggest keeping these originals on your own device and adding a short typed summary to Goliathon instead.",bullets:["Medical records are special-category data under UK GDPR. They have stricter legal protection, and more harm can follow if they are seen by the wrong person.","Advice from a solicitor may be legally privileged. Passing it to an outside service could affect that protection. This is a reason for caution, not legal advice: if in doubt, ask your solicitor before uploading it."],examplesIntro:"Instead of uploading the document, use Paste Email / Text to type a short note with just the facts your case needs. For example:",examples:["Medical report, Dr Smith, 14 March 2023: confirms back injury from the accident on 2 December 2022, and that I was unfit to drive for six months.","My solicitor advised me in writing on 3 May 2024 that the deadline for my tribunal claim was 30 June 2024."],after:"Goliathon gets what it needs for your timeline and analysis, and the original stays safely with you, ready to produce if a tribunal, court or adviser asks for it."},
-    {title:"Session files",body:"Save Session downloads a JSON file to your device only — not stored by Goliathon. Store it securely as it may contain sensitive information."},
+    {title:"Session files",body:"Save downloads a file to your device only. It is not stored by Goliathon. It holds your case and its private key, so keep it somewhere safe and don't send it to anyone you wouldn't trust with the case itself."},
     {title:"AI processing",body:"Your evidence, and any messages you send in Chat With This Case, are sent to Claude (Anthropic) via a secure server-side function, together with your case information so it can answer. Anthropic's privacy policy applies to this processing."},
     {title:"Contributions to Get SAFE",body:"If you choose to make a voluntary contribution, you are taken to a payment page run by Stripe, which processes the payment under its own privacy policy (stripe.com/privacy). Your card details go to Stripe and are never seen or stored by us. We receive a record of the payment, such as the amount, date and your email address, and keep it for accounting and tax purposes. Contributions are separate from Goliathon: no case information is sent to Stripe, and you do not need to contribute to use Goliathon. Contributions are payments to Academy of Life Planning Ltd, of which Get SAFE is a trading style."},{title:"Your rights",bullets:["See information held — email steve@academyoflifeplanning.com with your share link","Ask for corrections or deletion","Withdraw consent — request deletion at any time","Raise concerns with the ICO at ico.org.uk"]},
     {title:"Vulnerable adults",body:"We recognise many Goliathon users may be vulnerable. Your information is handled with care, dignity, and respect. You are not a case number. You are a person."},
@@ -1766,13 +1801,15 @@ function PrivacyPage({onBack}){
 export default function GoliathonApp(){
   const [showWelcome,setShowWelcome]=useState(!hasBeenWelcomed());
   const [showPrivacy,setShowPrivacy]=useState(false);
+  const [showSupport,setShowSupport]=useState(false);
   const [readOnly,setReadOnly]=useState(false);
   const [readOnlyDossier,setReadOnlyDossier]=useState(null);
-  const [cases,setCases]=useState(()=>{const s=loadCases();if(!s.length){const c={id:genId(),title:"My Case",dossier:null,shareId:genId()};saveCases([c]);return[c];}return s;});
+  const [cases,setCases]=useState(()=>{const s=loadCases();if(!s.length){const c={id:genId(),title:"My Case",dossier:null,shareId:genId(),ownerKey:newOwnerKey()};saveCases([c]);return[c];}return s;});
   const [activeId,setActiveIdState]=useState(()=>{const id=getActiveId();const s=loadCases();return s.find(c=>c.id===id)?id:s[0]?.id;});
   const setActiveId=useCallback((id)=>{setActiveIdState(id);try{localStorage.setItem(LS_ACTIVE,id);}catch{}},[]);
   const activeCase=cases.find(c=>c.id===activeId)||cases[0];
   setAiLogCase(activeCase?.id); // AI calls are recorded against the case on screen
+  setOwnerKey(activeCase?.ownerKey); // changes and chat for this case carry its owner key
   const dossier=activeCase?.dossier||null;
   const shareId=activeCase?.shareId||genId();
   const [processing,setProcessing]=useState(false);
@@ -1811,15 +1848,30 @@ export default function GoliathonApp(){
   // Supabase (from a previous session, before a refresh wiped local React
   // state), mark it as saved so the Chat panel and other saved-only UI
   // don't wrongly imply the case is unsaved.
+  // Cases made before owner keys existed get one now, kept on this device.
   useEffect(()=>{
-    if(!shareId)return;
+    if(activeCase&&!activeCase.ownerKey){
+      const k=newOwnerKey();setOwnerKey(k);
+      setCases(prev=>{const u=prev.map(c=>c.id===activeCase.id&&!c.ownerKey?{...c,ownerKey:k}:c);saveCases(u);return u;});
+    }
+  },[activeCase]);
+  const [notOwnerHere,setNotOwnerHere]=useState(false);
+  useEffect(()=>{
+    if(!shareId||!activeCase?.ownerKey)return;
+    if(window.location.pathname.startsWith('/dossier/'))return; // someone else's shared case is on screen
     let cancelled=false;
+    setNotOwnerHere(false);
     (async()=>{
       try{
-        const existing=await loadDossierFromDb(shareId);
+        const existing=await loadDossierFromDb(shareId,true);
         if(!cancelled&&existing){
           isSavedRef.current=true;
           setSaved(true);
+          if(existing.has_owner&&!existing.is_owner){setNotOwnerHere(true);}
+          else if(!existing.has_owner){
+            // Saved before owner keys: record this device's key (one-time claim).
+            try{await fetch("/api/dossier",{method:"PUT",headers:ownerHeaders({"Content-Type":"application/json"}),body:JSON.stringify({share_id:shareId})});}catch{}
+          }
         }
       }catch{
         // Silently ignore — if the check fails, the user can still save
@@ -1827,7 +1879,7 @@ export default function GoliathonApp(){
       }
     })();
     return ()=>{cancelled=true;};
-  },[shareId]);
+  },[shareId,activeCase?.ownerKey]);
   const fileRef=useRef(null);
   const restoreRef=useRef(null);
   const cameraRef=useRef(null);
@@ -1835,7 +1887,7 @@ export default function GoliathonApp(){
   useEffect(()=>{
     const path=window.location.pathname;
     const m=path.match(/\/dossier\/([a-z0-9]+)/i);
-    if(m){setReadOnly(true);loadDossierFromDb(m[1]).then(d=>{if(d)setReadOnlyDossier(d);});}
+    if(m){setReadOnly(true);loadDossierFromDb(m[1]).then(d=>{setReadOnlyDossier(d||{unavailable:true});}).catch(()=>setReadOnlyDossier({unavailable:true}));}
     if(path==="/privacy")setShowPrivacy(true);
   },[]);
 
@@ -1848,7 +1900,7 @@ export default function GoliathonApp(){
     updateCases(updated);setSaved(false);setSaveFailed(false);
     const {burden_of_proof_letter:_bpl,...dossierForDb}=newDossier;
     try{await saveDossierToDb({...dossierForDb,share_id:shareId},isSavedRef.current);isSavedRef.current=true;setSaved(true);}
-    catch(e){console.error("Save error:",e);setSaveFailed(true);}
+    catch(e){console.error("Save error:",e);setSaveFailed(true);if(e.code==="not_owner")setNotOwnerHere(true);}
   },[cases,activeId,shareId,updateCases]);
 
   // Cases saved before 29 Oct 2026 may have entries out of order: fix on open.
@@ -1857,14 +1909,14 @@ export default function GoliathonApp(){
   },[dossier,updateDossier]);
 
   const handleNewCase=useCallback(()=>{
-    const c={id:genId(),title:"New Case",dossier:null,shareId:genId()};
+    const c={id:genId(),title:"New Case",dossier:null,shareId:genId(),ownerKey:newOwnerKey()};
     const updated=[...cases,c];updateCases(updated);setActiveId(c.id);isSavedRef.current=false;setSaved(false);
   },[cases,updateCases,setActiveId]);
 
   const handleSwitchCase=useCallback((id)=>{setActiveId(id);isSavedRef.current=false;setSaved(false);},[setActiveId]);
 
   const handleClearAll=useCallback(()=>{
-    const c={id:genId(),title:"My Case",dossier:null,shareId:genId()};
+    const c={id:genId(),title:"My Case",dossier:null,shareId:genId(),ownerKey:newOwnerKey()};
     setCases([c]);saveCases([c]);setActiveId(c.id);
     isSavedRef.current=false;setSaved(false);
   },[setActiveId]);
@@ -1872,7 +1924,7 @@ export default function GoliathonApp(){
   const handleDeleteCase=useCallback((id)=>{
     if(!window.confirm("Delete this case? This cannot be undone."))return;
     const updated=cases.filter(c=>c.id!==id);
-    if(!updated.length){const c={id:genId(),title:"My Case",dossier:null,shareId:genId()};updated.push(c);}
+    if(!updated.length){const c={id:genId(),title:"My Case",dossier:null,shareId:genId(),ownerKey:newOwnerKey()};updated.push(c);}
     updateCases(updated);if(activeId===id){setActiveId(updated[0].id);}
   },[cases,activeId,updateCases,setActiveId]);
 
@@ -1892,7 +1944,7 @@ export default function GoliathonApp(){
 
   const handleReset=useCallback(()=>{
     if(!window.confirm("Reset this case? All dossier content will be cleared."))return;
-    const freshCase={id:genId(),title:"My Case",dossier:null,shareId:genId()};
+    const freshCase={id:genId(),title:"My Case",dossier:null,shareId:genId(),ownerKey:newOwnerKey()};
     const updated=cases.map(c=>c.id===activeId?freshCase:c);
     updateCases(updated);
     setActiveId(freshCase.id);
@@ -2210,7 +2262,7 @@ export default function GoliathonApp(){
   },[cameraPages,dossier,updateDossier]);
 
   if(showPrivacy)return<PrivacyPage onBack={()=>{setShowPrivacy(false);window.history.pushState({},"","/");}}/>;
-  if(readOnly){if(!readOnlyDossier)return<div style={{background:NAVY,minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center"}}><div style={{textAlign:"center",color:LIGHT}}><Spinner/><p style={{marginTop:16,color:"#7a96b0"}}>Loading dossier…</p></div></div>;return<ReadOnlyDossier dossier={readOnlyDossier}/>;}
+  if(readOnly){if(!readOnlyDossier)return<div style={{background:NAVY,minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center"}}><div style={{textAlign:"center",color:LIGHT}}><Spinner/><p style={{marginTop:16,color:"#7a96b0"}}>Loading dossier…</p></div></div>;if(readOnlyDossier.unavailable)return<div style={{background:NAVY,minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center",padding:24}}><div style={{textAlign:"center",color:LIGHT,maxWidth:440}}><div style={{fontSize:36,marginBottom:12}}>🔒</div><h2 style={{fontFamily:"'Poppins', sans-serif",color:WHITE,fontSize:20,margin:"0 0 10px"}}>This case isn't available</h2><p style={{color:"#9fb6cc",fontSize:14,lineHeight:1.7,margin:0}}>The person who shared it may have switched the link off, or deleted the case. If you need to see it, please ask them directly.</p></div></div>;return<ReadOnlyDossier dossier={readOnlyDossier}/>;}
   if(showWelcome)return<WelcomeScreen onStart={()=>{markWelcomed();setShowWelcome(false);}} onClose={hasBeenWelcomed()?()=>setShowWelcome(false):null}/>;
 
   const evidenceCount=dossier?.evidence?.length||0;
@@ -2219,11 +2271,14 @@ export default function GoliathonApp(){
     <div style={{background:NAVY,borderBottom:`3px solid ${YELLOW}`,padding:"12px 16px 0"}}>
       <div style={{maxWidth:1100,margin:"0 auto"}}>
         <div style={{display:"flex",alignItems:"center",gap:12,marginBottom:10}}>
-          <img src="/getsafe-logo.png" alt="Get SAFE" style={{width:40,height:40,objectFit:"contain",flexShrink:0}}/>
+          <a href="/" onClick={e=>{e.preventDefault();window.scrollTo({top:0,behavior:"smooth"});}} title="Home: back to the top of your case" aria-label="Goliathon home" style={{display:"flex",alignItems:"center",gap:12,flex:1,minWidth:0,textDecoration:"none"}}>
+          <img src="/getsafe-logo.png" alt="" style={{width:40,height:40,objectFit:"contain",flexShrink:0}}/>
           <div style={{flex:1,minWidth:0}}>
             <div style={{fontSize:9,letterSpacing:3,color:YELLOW,textTransform:"uppercase",fontFamily:"'Poppins', sans-serif"}}>Get SAFE · Academy of Life Planning</div>
             <h1 style={{margin:0,fontFamily:"'Poppins', sans-serif",fontSize:22,fontWeight:800,color:WHITE}}>GOLIATHON</h1>
           </div>
+          </a>
+          <button onClick={()=>setShowSupport(true)} style={{background:"none",border:`1px solid ${YELLOW}80`,borderRadius:6,padding:"6px 10px",color:YELLOW,fontSize:12,cursor:"pointer",whiteSpace:"nowrap",fontFamily:"'Poppins', sans-serif"}}>Need support now?</button>
           <CaseSwitcher cases={cases} activeId={activeId} onSwitch={handleSwitchCase} onNew={handleNewCase} onDelete={handleDeleteCase} onClearAll={handleClearAll}/>
         </div>
         <div style={{display:"flex",gap:6,marginBottom:10,flexWrap:"wrap",alignItems:"center"}}>
@@ -2261,7 +2316,7 @@ export default function GoliathonApp(){
 
       {evidenceCount===0&&!processing&&!threatProcessing&&<div style={{background:"#ffc72c15",border:"1px solid #ffc72c40",borderRadius:10,padding:"12px 14px",marginBottom:14,textAlign:"left"}}>
         <p style={{margin:"0 0 8px",fontFamily:"'Poppins', sans-serif",fontWeight:700,fontSize:13,color:WHITE}}>⚡ Just received a legal claim or threat?</p>
-        <p style={{margin:"0 0 10px",fontSize:12,color:"#a0b4c8",lineHeight:1.6}}>Start here. We will immediately identify what the claimant must prove and generate a challenge letter you can send today.</p>
+        <p style={{margin:"0 0 10px",fontSize:12,color:"#a0b4c8",lineHeight:1.6}}>Start here. We will immediately identify what the claimant must prove and generate a draft challenge letter for you to check before you send it.</p>
         <Btn small onClick={()=>setShowThreatIntake(true)}>Respond to a Legal Threat</Btn>
       </div>}
 
@@ -2280,7 +2335,8 @@ export default function GoliathonApp(){
               <Btn small variant="subtle" onClick={e=>{e.stopPropagation();setShowUrl(true);}}>🔗 Add URL</Btn>
               <Btn small variant="subtle" onClick={e=>{e.stopPropagation();setShowPasteText(true);}}>📝 Paste Email / Text</Btn>
             </div>
-            <p style={{margin:"10px 0 0",fontSize:11,color:"#5a7a96"}}>Accepts JPG, PNG, PDF, TXT, HTML, DOC, DOCX, MSG — or drag and drop a file here</p>
+            <p style={{margin:"10px 0 0",fontSize:11,color:"#8aa4bc"}}>Accepts JPG, PNG, PDF, TXT, HTML, DOC, DOCX, MSG — or drag and drop a file here</p>
+            <p onClick={e=>e.stopPropagation()} style={{margin:"8px auto 0",fontSize:12,color:"#c9d6e3",lineHeight:1.6,maxWidth:560}}><b style={{color:YELLOW}}>Keep your originals.</b> Goliathon is not a store for them. For medical records or a solicitor's advice, use Paste Email / Text to type a short summary instead of uploading the document.</p>
           </div>
         )}
       </div>
@@ -2291,7 +2347,7 @@ export default function GoliathonApp(){
         <div style={{position:"fixed",inset:0,background:"rgba(0,20,40,0.92)",zIndex:200,display:"flex",alignItems:"center",justifyContent:"center",padding:20,overflowY:"auto"}} onClick={()=>setShowThreatIntake(false)}>
           <div style={{background:"#0d2137",border:"1px solid #ffc72c60",borderRadius:16,padding:24,width:"100%",maxWidth:580}} onClick={e=>e.stopPropagation()}>
             <h3 style={{margin:"0 0 6px",color:"#ffc72c",fontFamily:"'Poppins', sans-serif",fontSize:17}}>⚡ Respond to a Legal Claim or Threat</h3>
-            <p style={{margin:"0 0 18px",fontSize:12,color:"#7a96b0",lineHeight:1.7}}>Tell us about the claim you have received. We will identify what the claimant must prove and generate a challenge letter you can send today — before you are required to respond.</p>
+            <p style={{margin:"0 0 18px",fontSize:12,color:"#7a96b0",lineHeight:1.7}}>Tell us about the claim you have received. We will identify what the claimant must prove and generate a draft challenge letter for you to check before you are required to respond.</p>
 
             <label style={{display:"block",fontSize:11,color:"#7a96b0",marginBottom:4,textTransform:"uppercase",letterSpacing:"0.05em"}}>Who is claiming against you?</label>
             <input value={threatForm.claimant} onChange={e=>setThreatForm(f=>({...f,claimant:e.target.value}))} placeholder="e.g. Barclays Bank PLC, Halifax, a debt collector…" style={{width:"100%",boxSizing:"border-box",background:"#0a1929",border:"1px solid #1e3a5f",borderRadius:8,padding:"8px 10px",color:"#c8dae6",fontSize:13,marginBottom:12}}/>
@@ -2331,7 +2387,7 @@ export default function GoliathonApp(){
             </div>
 
             <div style={{background:"#001830",border:"1px solid #1e3a5f",borderRadius:8,padding:"10px 12px",marginBottom:16}}>
-              <p style={{margin:0,fontSize:11,color:"#7a96b0",lineHeight:1.6}}>⚡ We will generate: five questions the claimant must answer · a challenge letter you can send today · your case overview · a Decision-Maker Summary{threatFile?" · full analysis of the attached document":""}</p>
+              <p style={{margin:0,fontSize:11,color:"#7a96b0",lineHeight:1.6}}>⚡ We will generate: five questions the claimant must answer · a draft challenge letter for you to check · your case overview · a Decision-Maker Summary{threatFile?" · full analysis of the attached document":""}</p>
             </div>
 
             <div style={{display:"flex",gap:8,justifyContent:"flex-end"}}>
@@ -2427,6 +2483,8 @@ export default function GoliathonApp(){
     )}
 
     {showShare&&<ShareModal shareId={shareId} onClose={()=>setShowShare(false)}/>}
+    {showSupport&&<SupportPanel onClose={()=>setShowSupport(false)}/>}
+    {notOwnerHere&&<div role="alert" style={{position:"fixed",bottom:16,left:"50%",transform:"translateX(-50%)",background:"#3d1f00",border:"1px solid #c98a2e",color:"#ffe2b8",borderRadius:10,padding:"12px 16px",maxWidth:560,width:"92%",fontSize:13,lineHeight:1.6,zIndex:900}}><b>Changes on this device aren't being saved online.</b> This case was set up on another device, which holds its key. Your work here is kept in this browser. To carry on with the online copy, use the device you started on, or open the saved case file from that device here (Restore). <button onClick={()=>setNotOwnerHere(false)} style={{marginLeft:6,background:"none",border:"none",color:"#ffe2b8",textDecoration:"underline",cursor:"pointer",fontSize:13}}>Dismiss</button></div>}
     {showDownload&&dossier&&<DownloadModal dossier={dossier} onClose={()=>setShowDownload(false)}/>}
     {editingEvidence!==null&&dossier?.evidence?.[editingEvidence]&&(<EditEvidenceModal item={dossier.evidence[editingEvidence]} index={editingEvidence} onSave={handleEditEvidence} onDelete={handleDeleteEvidence} onClose={()=>setEditingEvidence(null)}/>)}
     {editingTimeline!==null&&dossier?.timeline?.[editingTimeline]&&(<EditTimelineModal item={dossier.timeline[editingTimeline]} index={editingTimeline} onSave={handleEditTimeline} onDelete={handleDeleteTimeline} onClose={()=>setEditingTimeline(null)}/>)}

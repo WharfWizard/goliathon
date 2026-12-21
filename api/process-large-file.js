@@ -1,4 +1,4 @@
-import { createClient } from '@supabase/supabase-js';
+import { serverDb, EVIDENCE_BUCKET } from '../lib/db.js';
 import { originAllowed, resolveKey, describeAnthropicError } from '../lib/ai-key.js';
 
 // Processes a large evidence file (PDF or similar) that's too big to send
@@ -38,17 +38,19 @@ export default async function handler(req, res) {
     return res.status(400).json({ error: 'storagePath, mediaType, and promptText are required' });
   }
 
-  if (!process.env.SUPABASE_URL || !process.env.SUPABASE_ANON_KEY || !resolved.key) {
+  const supabase = serverDb();
+  if (!supabase || !resolved.key) {
     return res.status(500).json({ error: 'Missing required environment variables' });
   }
-
-  const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_ANON_KEY);
+  if (typeof storagePath !== 'string' || storagePath.includes('..') || storagePath.startsWith('/')) {
+    return res.status(400).json({ error: 'Invalid storagePath' });
+  }
 
   // Fetch the file from Storage server-side - no size restriction here,
   // unlike an incoming Vercel function request body.
   const { data: fileBlob, error: downloadError } = await supabase
     .storage
-    .from('evidence-uploads')
+    .from(EVIDENCE_BUCKET)
     .download(storagePath);
 
   if (downloadError || !fileBlob) {
@@ -57,6 +59,11 @@ export default async function handler(req, res) {
 
   const arrayBuffer = await fileBlob.arrayBuffer();
   const base64Data = Buffer.from(arrayBuffer).toString('base64');
+
+  // The file has been read into memory, so remove it from storage now.
+  // Goliathon does not keep copies of uploaded documents: the person keeps
+  // their originals. (If this fails, the request still carries on.)
+  try { await supabase.storage.from(EVIDENCE_BUCKET).remove([storagePath]); } catch (_) {}
 
   const SYSTEM = `You are the Goliathon AI created by Steve Conley, Founder of Get SAFE (Support After Financial Exploitation) and the Academy of Life Planning. Goliathon builds a professional evidence dossier for anyone in a dispute with an institution. Core values: dignity, precision, clarity, empowerment. Never give legal, financial, or mental-health advice. Write in plain English. Be warm, calm, and strategic. Never use markdown formatting (no asterisks, hashes, tables or horizontal rules) in any field: text is shown as written. For lists, use simple numbered lines (1. 2. 3.). Never present an allegation of criminal conduct (fraud, corruption, conspiracy, collusion, cover-up) as established fact, and never state that anyone committed a crime: describe what the evidence shows and what remains to be explained.`;
 

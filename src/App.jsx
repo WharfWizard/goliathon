@@ -58,6 +58,17 @@ const CURRENT_VERSION="3";
 // browser bundle at build time — this is the same anon key already used
 // server-side, just made available client-side for this one purpose.
 const supabaseBrowser=createClient(import.meta.env.VITE_SUPABASE_URL,import.meta.env.VITE_SUPABASE_ANON_KEY);
+// Large PDFs go to file storage through a one-time upload address from
+// Goliathon's server (the public key can no longer write to storage). The
+// server deletes the file again once it has been read.
+async function uploadLargePdf(file,caseId){
+  const r=await fetch("/api/upload-url",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({caseId,filename:file.name,size:file.size})});
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok||!j.token)throw new Error('Upload failed: '+(j.error||('error '+r.status)));
+  const {error}=await supabaseBrowser.storage.from('evidence-uploads').uploadToSignedUrl(j.path,j.token,file,{contentType:file.type||'application/pdf'});
+  if(error)throw new Error('Upload failed: '+error.message);
+  return j.path;
+}
 
 // Builds the evidence-analysis prompt, including existing-case context.
 // Shared between processEvidence (small/direct files) and processLargeFile
@@ -304,9 +315,7 @@ async function describeAttachment(file,shareId){
     }else if(ext==="pdf"){
       if(file.size>20*MB)return notRead("larger than 20MB. Please upload it separately in smaller parts.");
       if(file.size>2.5*MB){
-        const storagePath=`${shareId}/${Date.now()}_${name}`;
-        const {error:uploadError}=await supabaseBrowser.storage.from('evidence-uploads').upload(storagePath,file,{contentType:'application/pdf'});
-        if(uploadError)throw new Error('Upload failed: '+uploadError.message);
+        const storagePath=await uploadLargePdf(file,shareId);
         return finishAttachment(name,await ai(async()=>{
           const res=await fetch("/api/process-large-file",{method:"POST",headers:aiHeaders({"Content-Type":"application/json"}),body:JSON.stringify({storagePath,mediaType:'application/pdf',promptText:`Attachment filename: ${name}\n\n${ATTACHMENT_PROMPT}`})});
           const data=await res.json();
@@ -2092,9 +2101,7 @@ export default function GoliathonApp(){
   const processLargeFile=useCallback(async(file)=>{
     setProcessing(true);setProcessingMsg(`Uploading ${file.name}…`);
     try{
-      const storagePath=`${shareId}/${Date.now()}_${file.name}`;
-      const {error:uploadError}=await supabaseBrowser.storage.from('evidence-uploads').upload(storagePath,file,{contentType:file.type||'application/pdf'});
-      if(uploadError)throw new Error('Upload failed: '+uploadError.message);
+      const storagePath=await uploadLargePdf(file,shareId);
       setProcessingMsg("Analysing evidence…");
       const promptText=`Analyse this uploaded document as evidence. Filename: ${file.name}`+buildEvidencePrompt(dossier);
       const res=await fetch("/api/process-large-file",{method:"POST",headers:aiHeaders({"Content-Type":"application/json"}),body:JSON.stringify({storagePath,mediaType:'application/pdf',promptText})});

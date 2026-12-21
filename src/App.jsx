@@ -47,9 +47,19 @@ async function saveDossierToDb(payload,isUpdate){
   }
 }
 async function loadDossierFromDb(id,asOwner){const r=await fetch(`/api/dossier?share_id=${encodeURIComponent(id)}`,asOwner?{headers:ownerHeaders()}:undefined);if(!r.ok)return null;return r.json();}
+// Remove the online copies of cases that are being deleted or reset in this
+// browser. Each case carries its own owner key. Returns how many failed.
+async function deleteOnlineCopies(list){
+  let failed=0;
+  for(const c of list){
+    if(!c?.shareId||!c.ownerKey)continue;
+    try{if(!(await deleteDossierFromDb(c.shareId,c.ownerKey)))failed++;}catch{failed++;}
+  }
+  return failed;
+}
 // Switch the share link on or off (owner only).
 async function setSharing(id,on){const r=await fetch("/api/dossier",{method:"PUT",headers:ownerHeaders({"Content-Type":"application/json"}),body:JSON.stringify({share_id:id,share_enabled:on})});const d=await r.json().catch(()=>({}));if(!r.ok||d.error)throw new Error(d.error||("error "+r.status));return d;}
-async function deleteDossierFromDb(id){const r=await fetch("/api/dossier",{method:"DELETE",headers:ownerHeaders({"Content-Type":"application/json"}),body:JSON.stringify({share_id:id})});return r.ok;}
+async function deleteDossierFromDb(id,key){const r=await fetch("/api/dossier",{method:"DELETE",headers:key?{"Content-Type":"application/json","x-goliathon-owner-key":key}:ownerHeaders({"Content-Type":"application/json"}),body:JSON.stringify({share_id:id})});return r.ok;}
 
 // LocalStorage
 const LS_CASES="goliathon_cases_v3",LS_ACTIVE="goliathon_active_v3",LS_WELCOMED="goliathon_welcomed";
@@ -840,7 +850,7 @@ function CaseSwitcher({cases,activeId,onSwitch,onNew,onDelete,onClearAll}){
       </div>))}
       <div style={{borderTop:`1px solid ${BORDER}`,marginTop:8,paddingTop:8,display:"flex",gap:6}}>
         <button onClick={()=>{onNew();setOpen(false);}} style={{flex:1,background:YELLOW+"20",border:`1px solid ${YELLOW}40`,borderRadius:6,padding:"8px 10px",color:YELLOW,fontSize:12,cursor:"pointer",fontFamily:"'Poppins', sans-serif",fontWeight:700}}>+ New Case</button>
-        <button onClick={()=>{if(window.confirm("Clear all case history and start fresh?"))onClearAll();setOpen(false);}} style={{background:"#c0392b20",border:"1px solid #e5737340",borderRadius:6,padding:"8px 10px",color:"#e57373",fontSize:11,cursor:"pointer",fontFamily:"'Poppins', sans-serif",fontWeight:700}}>Clear All</button>
+        <button onClick={()=>{if(window.confirm("Clear all cases and start fresh? This removes every case from this browser and deletes their online copies, chat messages and stored files. If you might need them again, use Save first."))onClearAll();setOpen(false);}} style={{background:"#c0392b20",border:"1px solid #e5737340",borderRadius:6,padding:"8px 10px",color:"#e57373",fontSize:11,cursor:"pointer",fontFamily:"'Poppins', sans-serif",fontWeight:700}}>Clear All</button>
       </div>
     </div>)}
   </div>);
@@ -1780,11 +1790,11 @@ function PrivacyPage({onBack}){
     {title:"Your privacy matters",body:"Get SAFE exists to support people harmed by financial exploitation. We treat your information with care, respect, and confidentiality."},
     {title:"Who we are",body:"Get SAFE is fiscally hosted by the Academy of Life Planning Limited (AoLP), the legal data controller. Your data is used only for Get SAFE purposes.",contact:true},
     {title:"What Goliathon collects",bullets:["Dossier content stored in Supabase to enable the shareable link and case chat, under a random ID. We don't ask for your name, but the documents you add may identify you.","No account required. We do not collect your name or email unless you include it in uploaded documents.","Camera scan images are sent to AI for analysis only — not stored by Goliathon.","Basic website data may be collected by Vercel and Supabase for operations.","Chat messages you send in Chat With This Case are stored with your dossier in Supabase. You can delete individual messages in the chat.","PDF files larger than 2.5MB are uploaded to private file storage (Supabase) so they can be read, and are deleted from storage as soon as they have been read. Keep your originals: Goliathon is not a store for them.","We do not use tracking cookies, advertising, or sell data."]},
-    {title:"How your dossier is stored",body:"Your dossier is saved to Supabase each time you add evidence, under a random ID. Only Goliathon's own server can reach the database. The device you create a case on holds a private key for it (also kept in your saved case file), and only that key can change or delete the case or use its chat. If you click Share, anyone with that link can read your dossier, but cannot change or delete it. You can switch the link off at any time from the Share window. Deleting the case from the app removes the online copy, its chat messages and any stored files. If you need help, email us, but please don't send your share link."},
+    {title:"How your dossier is stored",body:"Your dossier is saved to Supabase each time you add evidence, under a random ID. Only Goliathon's own server can reach the database. The device you create a case on holds a private key for it (also kept in your saved case file), and only that key can change or delete the case or use its chat. If you click Share, anyone with that link can read your dossier, but cannot change or delete it. You can switch the link off at any time from the Share window. Deleting a case (with 🗑 Delete, Reset, or from your case list) removes the online copy, its chat messages and any stored files. If you need help, email us, but please don't send your share link."},
     {title:"Sensitive documents: medical records and legal advice",body:"Two kinds of document carry more risk than the rest. While we finish some security improvements, we suggest keeping these originals on your own device and adding a short typed summary to Goliathon instead.",bullets:["Medical records are special-category data under UK GDPR. They have stricter legal protection, and more harm can follow if they are seen by the wrong person.","Advice from a solicitor may be legally privileged. Passing it to an outside service could affect that protection. This is a reason for caution, not legal advice: if in doubt, ask your solicitor before uploading it."],examplesIntro:"Instead of uploading the document, use Paste Email / Text to type a short note with just the facts your case needs. For example:",examples:["Medical report, Dr Smith, 14 March 2023: confirms back injury from the accident on 2 December 2022, and that I was unfit to drive for six months.","My solicitor advised me in writing on 3 May 2024 that the deadline for my tribunal claim was 30 June 2024."],after:"Goliathon gets what it needs for your timeline and analysis, and the original stays safely with you, ready to produce if a tribunal, court or adviser asks for it."},
     {title:"Session files",body:"Save downloads a file to your device only. It is not stored by Goliathon. It holds your case and its private key, so keep it somewhere safe and don't send it to anyone you wouldn't trust with the case itself."},
     {title:"AI processing",body:"Your evidence, and any messages you send in Chat With This Case, are sent to Claude (Anthropic) via a secure server-side function, together with your case information so it can answer. Anthropic's privacy policy applies to this processing."},
-    {title:"Contributions to Get SAFE",body:"If you choose to make a voluntary contribution, you are taken to a payment page run by Stripe, which processes the payment under its own privacy policy (stripe.com/privacy). Your card details go to Stripe and are never seen or stored by us. We receive a record of the payment, such as the amount, date and your email address, and keep it for accounting and tax purposes. Contributions are separate from Goliathon: no case information is sent to Stripe, and you do not need to contribute to use Goliathon. Contributions are payments to Academy of Life Planning Ltd, of which Get SAFE is a trading style."},{title:"Your rights",bullets:["See information held — email steve@academyoflifeplanning.com with your share link","Ask for corrections or deletion","Withdraw consent — request deletion at any time","Raise concerns with the ICO at ico.org.uk"]},
+    {title:"Contributions to Get SAFE",body:"If you choose to make a voluntary contribution, you are taken to a payment page run by Stripe, which processes the payment under its own privacy policy (stripe.com/privacy). Your card details go to Stripe and are never seen or stored by us. We receive a record of the payment, such as the amount, date and your email address, and keep it for accounting and tax purposes. Contributions are separate from Goliathon: no case information is sent to Stripe, and you do not need to contribute to use Goliathon. Contributions are payments to Academy of Life Planning Ltd, of which Get SAFE is a trading style."},{title:"Your rights",bullets:["See what is held: everything Goliathon holds about your case is on your screen, and Download gives you a full copy","Correct it: edit or remove any item in your case yourself","Delete it: 🗑 Delete, Reset, or deleting a case from your case list removes the online copy, its chat messages and any stored files, straight away","Need help with any of this? Email steve@academyoflifeplanning.com with your case title and roughly when you started it. Please don't send your share link","Raise concerns with the ICO at ico.org.uk"]},
     {title:"Vulnerable adults",body:"We recognise many Goliathon users may be vulnerable. Your information is handled with care, dignity, and respect. You are not a case number. You are a person."},
     {title:"Changes to this policy",body:"We may update this policy from time to time. Last updated: December 2026."},
   ];
@@ -1915,17 +1925,22 @@ export default function GoliathonApp(){
 
   const handleSwitchCase=useCallback((id)=>{setActiveId(id);isSavedRef.current=false;setSaved(false);},[setActiveId]);
 
-  const handleClearAll=useCallback(()=>{
+  const handleClearAll=useCallback(async()=>{
+    const old=cases;
     const c={id:genId(),title:"My Case",dossier:null,shareId:genId(),ownerKey:newOwnerKey()};
     setCases([c]);saveCases([c]);setActiveId(c.id);
     isSavedRef.current=false;setSaved(false);
-  },[setActiveId]);
+    const failed=await deleteOnlineCopies(old);
+    if(failed)alert(`${failed} online ${failed===1?"copy":"copies"} could not be deleted just now. Please email us if you need help.`);
+  },[cases,setActiveId]);
 
-  const handleDeleteCase=useCallback((id)=>{
-    if(!window.confirm("Delete this case? This cannot be undone."))return;
+  const handleDeleteCase=useCallback(async(id)=>{
+    if(!window.confirm("Delete this case? This removes it from this browser and deletes its online copy, chat messages and stored files. If you might need it again, use Save first. This cannot be undone."))return;
+    const gone=cases.find(c=>c.id===id);
     const updated=cases.filter(c=>c.id!==id);
     if(!updated.length){const c={id:genId(),title:"My Case",dossier:null,shareId:genId(),ownerKey:newOwnerKey()};updated.push(c);}
     updateCases(updated);if(activeId===id){setActiveId(updated[0].id);}
+    if(await deleteOnlineCopies([gone]))alert("The case was removed from this browser, but its online copy could not be deleted just now. Please email us if you need help.");
   },[cases,activeId,updateCases,setActiveId]);
 
   const handleSaveLocal=useCallback(()=>{
@@ -1942,14 +1957,16 @@ export default function GoliathonApp(){
     reader.readAsText(file);
   },[cases,activeId,updateCases,setActiveId]);
 
-  const handleReset=useCallback(()=>{
-    if(!window.confirm("Reset this case? All dossier content will be cleared."))return;
+  const handleReset=useCallback(async()=>{
+    if(!window.confirm("Reset this case? All its content will be cleared, and its online copy, chat messages and stored files deleted. If you might need it again, use Save first."))return;
+    const gone=cases.find(c=>c.id===activeId);
     const freshCase={id:genId(),title:"My Case",dossier:null,shareId:genId(),ownerKey:newOwnerKey()};
     const updated=cases.map(c=>c.id===activeId?freshCase:c);
     updateCases(updated);
     setActiveId(freshCase.id);
     isSavedRef.current=false;
     setSaved(false);
+    if(await deleteOnlineCopies([gone]))alert("The case was cleared here, but its online copy could not be deleted just now. Please email us if you need help.");
   },[cases,activeId,updateCases,setActiveId]);
 
   const handleDeleteDossier=useCallback(async()=>{

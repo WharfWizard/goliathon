@@ -1,4 +1,5 @@
 import { serverDb } from '../lib/db.js';
+import { ownerKeyFrom, accessFor } from '../lib/owner.js';
 import { originAllowed, resolveKey, describeAnthropicError } from '../lib/ai-key.js';
 
 // How many prior messages (user + assistant combined) to resend as context
@@ -33,6 +34,21 @@ const MAX_MESSAGES_PER_CASE_PER_DAY = 30;
 export default async function handler(req, res) {
   const supabase = serverDb();
   if (!supabase) return res.status(500).json({ error: 'Missing required environment variables' });
+
+  // Chat belongs to the person who holds the case: every operation needs
+  // the owner key (see lib/owner.js). A share link gives no chat access.
+  const ownerKey = ownerKeyFrom(req);
+  const caseIdIn = req.method === 'GET' ? req.query?.caseId : req.body?.caseId;
+  if (caseIdIn) {
+    const { data: row, error: rowError } = await supabase.from('dossiers').select('*').eq('share_id', caseIdIn).maybeSingle();
+    if (rowError) return res.status(500).json({ error: 'Could not check the case' });
+    if (row) {
+      const access = accessFor(row, ownerKey);
+      if (access === 'none') return res.status(403).json({ error: 'Only the person who holds this case can use its chat.', code: 'not_owner' });
+    } else if (req.method !== 'POST') {
+      return res.status(404).json({ error: 'Case not found' });
+    }
+  }
 
   // --- GET: load existing chat history for a case, so the chat panel can
   // show past messages again after a refresh or reopen. ---

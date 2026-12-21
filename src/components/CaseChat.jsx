@@ -2,6 +2,7 @@ import { useState, useRef, useEffect } from "react";
 import { aiHeaders, notifyAiError } from "../lib/userKey";
 import FormattedText from "./FormattedText";
 import { logAiUse } from "../lib/aiLog";
+import { ownerHeaders } from "../lib/owner";
 
 const NAVY = "#00274d", YELLOW = "#ffc72c", WHITE = "#ffffff", PANEL = "#002a57", BORDER = "#003a6e", LIGHT = "#e8eef4";
 
@@ -32,7 +33,7 @@ export default function CaseChat({ caseId, caseSetup }) {
     if (!caseId) return;
     let cancelled = false;
     setLoadingHistory(true);
-    fetch(`/api/case-chat?caseId=${encodeURIComponent(caseId)}`)
+    fetch(`/api/case-chat?caseId=${encodeURIComponent(caseId)}`, { headers: ownerHeaders() })
       .then((r) => r.json())
       .then((data) => {
         if (cancelled) return;
@@ -56,7 +57,7 @@ export default function CaseChat({ caseId, caseSetup }) {
     try {
       await fetch("/api/case-chat", {
         method: "DELETE",
-        headers: { "Content-Type": "application/json" },
+        headers: ownerHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ caseId, messageId: id }),
       });
     } catch {
@@ -82,7 +83,7 @@ export default function CaseChat({ caseId, caseSetup }) {
       try {
         await fetch("/api/case-chat", {
           method: "DELETE",
-          headers: { "Content-Type": "application/json" },
+          headers: ownerHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({ caseId, messageId: id }),
         });
       } catch {
@@ -105,7 +106,7 @@ export default function CaseChat({ caseId, caseSetup }) {
       // aiHeaders adds the member's own Anthropic key, if they've added one.
       const response = await fetch("/api/case-chat", {
         method: "POST",
-        headers: aiHeaders({ "Content-Type": "application/json" }),
+        headers: ownerHeaders(aiHeaders({ "Content-Type": "application/json" })),
         body: JSON.stringify({ caseId, message: text, caseSetup: caseSetup || null }),
       });
 

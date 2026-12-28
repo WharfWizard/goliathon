@@ -1,10 +1,11 @@
-import { useState, useRef, useCallback, useEffect } from "react";
+import { useState, useRef, useCallback, useEffect, useMemo } from "react";
 import CaseChat from "./components/CaseChat";
 import OwnKeyPanel from "./components/OwnKeyPanel";
 import FormattedText,{InlineText} from "./components/FormattedText";
 import {logAiUse,setAiLogCase,getAiLog,setAiLogChecks,aiLogCsv} from "./lib/aiLog";
 import { aiHeaders, notifyAiError } from "./lib/userKey";
 import { setOwnerKey, ownerHeaders, newOwnerKey } from "./lib/owner";
+import { loadStoredCases, storeCases, askToKeepStorage } from "./lib/caseStore";
 import { createClient } from "@supabase/supabase-js";
 
 if (!document.getElementById("goliathon-fonts")) {
@@ -185,8 +186,11 @@ function mergeParsedIntoDossier(current,parsed){
   }catch{}
 })();
 
-function loadCases(){try{const d=JSON.parse(localStorage.getItem(LS_CASES)||"[]");return Array.isArray(d)?d:[];}catch{return[];}}
-function saveCases(c){try{localStorage.setItem(LS_CASES,JSON.stringify(c));}catch{}}
+// Cases are kept on this device in the browser's own database (see
+// lib/caseStore.js). They are read once at start-up, before the app shows.
+let BOOT_CASES=[];
+function loadCases(){return BOOT_CASES;}
+function saveCases(c){BOOT_CASES=c;storeCases(c);}
 function getActiveId(){try{return localStorage.getItem(LS_ACTIVE)||null;}catch{return null;}}
 function hasBeenWelcomed(){try{return!!localStorage.getItem(LS_WELCOMED);}catch{return false;}}
 function markWelcomed(){try{localStorage.setItem(LS_WELCOMED,"1");}catch{}}
@@ -1086,27 +1090,47 @@ function SupportPanel({onClose}){
   </div>);
 }
 
-function ShareModal({shareId,onClose}){
+// Sharing makes the ONLY online copy of a case. Until then the case exists
+// only on this device. Stopping sharing deletes the online copy.
+function ShareModal({shareId,dossier,shared,legacy,onChange,onClose}){
   const url=`${window.location.origin}/dossier/${shareId}`;
   const [copied,setCopied]=useState(false);
-  const [on,setOn]=useState(null); // null = checking
   const [busy,setBusy]=useState(false);
   const [err,setErr]=useState("");
-  useEffect(()=>{let c=false;loadDossierFromDb(shareId,true).then(d=>{if(!c)setOn(d?d.share_enabled!==false:true);}).catch(()=>{if(!c)setOn(true);});return()=>{c=true;};},[shareId]);
+  const live=shared||legacy;
   const copy=()=>{navigator.clipboard.writeText(url);setCopied(true);setTimeout(()=>setCopied(false),2000);};
-  const toggle=async()=>{setBusy(true);setErr("");try{await setSharing(shareId,!on);setOn(!on);}catch(e){setErr("That didn't work: "+e.message);}setBusy(false);};
+  const start=async()=>{setBusy(true);setErr("");
+    try{const {burden_of_proof_letter:_b,...d}=dossier||{};await saveDossierToDb({...d,share_id:shareId,share_enabled:true},live);onChange({shared:true,onlineLegacy:false,onlineChecked:true});}
+    catch(e){setErr("Couldn't create the link: "+e.message);}
+    setBusy(false);};
+  const stop=async()=>{
+    if(!window.confirm("Stop sharing? The online copy will be deleted and the link will stop working. Your case stays on this device."))return;
+    setBusy(true);setErr("");
+    const ok=await deleteDossierFromDb(shareId);
+    if(ok)onChange({shared:false,onlineLegacy:false,onlineChecked:true});else setErr("Couldn't delete the online copy just now. Please try again.");
+    setBusy(false);};
   return(<div style={{position:"fixed",inset:0,background:"#000000cc",display:"flex",alignItems:"center",justifyContent:"center",zIndex:1000}}>
-    <div role="dialog" aria-modal="true" aria-labelledby="share-title" style={{background:PANEL,border:`1px solid ${BORDER}`,borderRadius:16,padding:32,maxWidth:460,width:"90%"}}>
-      <div style={{textAlign:"center",marginBottom:20}}><div style={{fontSize:36,marginBottom:10}}>🔗</div><h3 id="share-title" style={{margin:0,fontFamily:"'Poppins', sans-serif",color:WHITE,fontSize:19,fontWeight:700}}>Share Your Dossier</h3><p style={{color:"#9fb6cc",fontSize:13,margin:"8px 0 0",lineHeight:1.6}}>Anyone with this link can read your dossier. They can't change or delete it, or use its chat. Share it only with people you trust, and switch it off when they no longer need it.</p></div>
-      {on===false?<div style={{background:"#2a1a1a",border:"1px solid #7a3a3a",borderRadius:8,padding:"10px 14px",marginBottom:14,fontSize:13,color:"#f3c0c0",lineHeight:1.6}}>Sharing is switched off. Anyone opening the link will see that the case isn't available.</div>
-      :<div style={{background:"#001e3d",border:`1px solid ${BORDER}`,borderRadius:8,padding:"10px 14px",marginBottom:14,wordBreak:"break-all",fontSize:13,color:YELLOW,fontFamily:"monospace"}}>{url}</div>}
-      <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
-        {on!==false&&<Btn onClick={copy} fullWidth>{copied?"✓ Copied!":"Copy Link"}</Btn>}
-        <Btn variant="subtle" onClick={toggle} disabled={busy||on===null}>{on===null?"Checking…":busy?"Please wait…":on?"Switch link off":"Switch link on"}</Btn>
-        <Btn variant="subtle" onClick={onClose}>Close</Btn>
-      </div>
+    <div role="dialog" aria-modal="true" aria-labelledby="share-title" style={{background:PANEL,border:`1px solid ${BORDER}`,borderRadius:16,padding:32,maxWidth:480,width:"90%"}}>
+      <div style={{textAlign:"center",marginBottom:18}}><div style={{fontSize:36,marginBottom:10}}>🔗</div><h3 id="share-title" style={{margin:0,fontFamily:"'Poppins', sans-serif",color:WHITE,fontSize:19,fontWeight:700}}>Share Your Dossier</h3></div>
+      {!shared?<>
+        <p style={{color:"#b8cadb",fontSize:13,margin:"0 0 12px",lineHeight:1.7}}>Your case is kept on this device only. Sharing puts a <b>read-only copy online</b> so someone you trust can open it with a link. They can't change or delete it, or use its chat.</p>
+        {legacy&&<p style={{color:"#ffe2b8",fontSize:13,margin:"0 0 12px",lineHeight:1.7,background:"#3d1f00",border:"1px solid #c98a2e",borderRadius:8,padding:"10px 12px"}}>There's already an online copy of this case from before. If you've given its link to someone, choose <b>Share</b> to keep it working and up to date. If not, you can delete it.</p>}
+        <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+          <Btn onClick={start} disabled={busy} fullWidth>{busy?"Please wait…":legacy?"Share (keep the link working)":"Create a share link"}</Btn>
+          {legacy&&<Btn variant="subtle" onClick={stop} disabled={busy}>Delete the online copy</Btn>}
+          <Btn variant="subtle" onClick={onClose}>Close</Btn>
+        </div>
+      </>:<>
+        <p style={{color:"#b8cadb",fontSize:13,margin:"0 0 12px",lineHeight:1.7}}>Anyone with this link can read your dossier. They can't change or delete it, or use its chat. It shows the latest version while you're sharing. Share it only with people you trust.</p>
+        <div style={{background:"#001e3d",border:`1px solid ${BORDER}`,borderRadius:8,padding:"10px 14px",marginBottom:14,wordBreak:"break-all",fontSize:13,color:YELLOW,fontFamily:"monospace"}}>{url}</div>
+        <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+          <Btn onClick={copy} fullWidth>{copied?"✓ Copied!":"Copy Link"}</Btn>
+          <Btn variant="subtle" onClick={start} disabled={busy}>{busy?"Please wait…":"Update now"}</Btn>
+          <Btn variant="subtle" onClick={stop} disabled={busy}>Stop sharing</Btn>
+          <Btn variant="subtle" onClick={onClose}>Close</Btn>
+        </div>
+      </>}
       {err&&<p role="alert" style={{margin:"12px 0 0",fontSize:12,color:"#f3a0a0"}}>{err}</p>}
-      <p style={{margin:"14px 0 0",fontSize:12,color:"#8aa4bc",textAlign:"center",lineHeight:1.6}}>While it's on, the link shows the latest version of your dossier.</p>
     </div>
   </div>);
 }
@@ -1789,11 +1813,11 @@ function PrivacyPage({onBack}){
   const sections=[
     {title:"Your privacy matters",body:"Get SAFE exists to support people harmed by financial exploitation. We treat your information with care, respect, and confidentiality."},
     {title:"Who we are",body:"Get SAFE is fiscally hosted by the Academy of Life Planning Limited (AoLP), the legal data controller. Your data is used only for Get SAFE purposes.",contact:true},
-    {title:"What Goliathon collects",bullets:["Dossier content stored in Supabase to enable the shareable link and case chat, under a random ID. We don't ask for your name, but the documents you add may identify you.","No account required. We do not collect your name or email unless you include it in uploaded documents.","Camera scan images are sent to AI for analysis only — not stored by Goliathon.","Basic website data may be collected by Vercel and Supabase for operations.","Chat messages you send in Chat With This Case are stored with your dossier in Supabase. You can delete individual messages in the chat.","PDF files larger than 2.5MB are uploaded to private file storage (Supabase) so they can be read, and are deleted from storage as soon as they have been read. Keep your originals: Goliathon is not a store for them.","We do not use tracking cookies, advertising, or sell data."]},
-    {title:"How your dossier is stored",body:"Your dossier is saved to Supabase each time you add evidence, under a random ID. Only Goliathon's own server can reach the database. The device you create a case on holds a private key for it (also kept in your saved case file), and only that key can change or delete the case or use its chat. If you click Share, anyone with that link can read your dossier, but cannot change or delete it. You can switch the link off at any time from the Share window. Deleting a case (with 🗑 Delete, Reset, or from your case list) removes the online copy, its chat messages and any stored files. If you need help, email us, but please don't send your share link."},
+    {title:"What Goliathon collects",bullets:["Your case is kept on your own device, in this browser. It goes online only if you choose to share it. We don't ask for your name, but the documents you add may identify you.","No account required. We do not collect your name or email unless you include it in uploaded documents.","Camera scan images are sent to AI for analysis only — not stored by Goliathon.","Basic website data may be collected by Vercel and Supabase for operations.","Chat With This Case conversations are kept on your device with your case. You can delete any message. For each question, Goliathon counts that one was asked (for the daily limit), but keeps no words.","PDF files larger than 2.5MB are uploaded to private file storage (Supabase) so they can be read, and are deleted from storage as soon as they have been read. Keep your originals: Goliathon is not a store for them.","We do not use tracking cookies, advertising, or sell data."]},
+    {title:"How your dossier is stored",body:"Your case is saved automatically on this device as you work, in the browser's own storage. It is not saved online. If you choose Share, a read-only copy goes online (Supabase) so the person you send the link to can read it. They cannot change or delete it, or use its chat. While you are sharing, the online copy is updated as you work. Stop sharing deletes it and the link stops working. Only Goliathon's own server can reach that database. Cases saved online before this change stay online until you open them: Goliathon then brings them onto your device and asks whether to keep the online copy as a share link or delete it. Because your case lives on this device, keep a backup: Save downloads a full copy. If the device is lost or the browser is cleared, that file is the only other copy. If you need help, email us, but please don't send your share link."},
     {title:"Sensitive documents: medical records and legal advice",body:"Two kinds of document carry more risk than the rest. While we finish some security improvements, we suggest keeping these originals on your own device and adding a short typed summary to Goliathon instead.",bullets:["Medical records are special-category data under UK GDPR. They have stricter legal protection, and more harm can follow if they are seen by the wrong person.","Advice from a solicitor may be legally privileged. Passing it to an outside service could affect that protection. This is a reason for caution, not legal advice: if in doubt, ask your solicitor before uploading it."],examplesIntro:"Instead of uploading the document, use Paste Email / Text to type a short note with just the facts your case needs. For example:",examples:["Medical report, Dr Smith, 14 March 2023: confirms back injury from the accident on 2 December 2022, and that I was unfit to drive for six months.","My solicitor advised me in writing on 3 May 2024 that the deadline for my tribunal claim was 30 June 2024."],after:"Goliathon gets what it needs for your timeline and analysis, and the original stays safely with you, ready to produce if a tribunal, court or adviser asks for it."},
     {title:"Session files",body:"Save downloads a file to your device only. It is not stored by Goliathon. It holds your case and its private key, so keep it somewhere safe and don't send it to anyone you wouldn't trust with the case itself."},
-    {title:"AI processing",body:"Your evidence, and any messages you send in Chat With This Case, are sent to Claude (Anthropic) via a secure server-side function, together with your case information so it can answer. Anthropic's privacy policy applies to this processing."},
+    {title:"AI processing",body:"Your evidence, and any messages you send in Chat With This Case, are sent to Claude (Anthropic) through Goliathon's server, together with your case information so it can answer. Goliathon's server passes them on and does not keep them. Anthropic's privacy policy applies to this processing."},
     {title:"Contributions to Get SAFE",body:"If you choose to make a voluntary contribution, you are taken to a payment page run by Stripe, which processes the payment under its own privacy policy (stripe.com/privacy). Your card details go to Stripe and are never seen or stored by us. We receive a record of the payment, such as the amount, date and your email address, and keep it for accounting and tax purposes. Contributions are separate from Goliathon: no case information is sent to Stripe, and you do not need to contribute to use Goliathon. Contributions are payments to Academy of Life Planning Ltd, of which Get SAFE is a trading style."},{title:"Your rights",bullets:["See what is held: everything Goliathon holds about your case is on your screen, and Download gives you a full copy","Correct it: edit or remove any item in your case yourself","Delete it: 🗑 Delete, Reset, or deleting a case from your case list removes the online copy, its chat messages and any stored files, straight away","Need help with any of this? Email steve@academyoflifeplanning.com with your case title and roughly when you started it. Please don't send your share link","Raise concerns with the ICO at ico.org.uk"]},
     {title:"Vulnerable adults",body:"We recognise many Goliathon users may be vulnerable. Your information is handled with care, dignity, and respect. You are not a case number. You are a person."},
     {title:"Changes to this policy",body:"We may update this policy from time to time. Last updated: December 2026."},
@@ -1808,7 +1832,24 @@ function PrivacyPage({onBack}){
   </div>);
 }
 
+// Reads the cases from this device before the app starts.
 export default function GoliathonApp(){
+  const [ready,setReady]=useState(false);
+  const [bootError,setBootError]=useState("");
+  useEffect(()=>{
+    let done=false;
+    loadStoredCases().then(cs=>{BOOT_CASES=Array.isArray(cs)?cs:[];}).catch(e=>{
+      // Fall back to the old browser storage so nothing is lost; saving will warn.
+      try{const d=JSON.parse(localStorage.getItem(LS_CASES)||"[]");BOOT_CASES=Array.isArray(d)?d:[];}catch{BOOT_CASES=[];}
+      setBootError(e?.message||"Storage on this device isn't available.");
+    }).finally(()=>{if(!done){setReady(true);askToKeepStorage();}});
+    return()=>{done=true;};
+  },[]);
+  if(!ready)return<div style={{background:NAVY,minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center",color:"#9fb6cc",fontFamily:"'Open Sans', sans-serif",fontSize:14}}>Opening your cases…</div>;
+  return<GoliathonMain bootError={bootError}/>;
+}
+
+function GoliathonMain({bootError}){
   const [showWelcome,setShowWelcome]=useState(!hasBeenWelcomed());
   const [showPrivacy,setShowPrivacy]=useState(false);
   const [showSupport,setShowSupport]=useState(false);
@@ -1851,8 +1892,19 @@ export default function GoliathonApp(){
   const [editingTitle,setEditingTitle]=useState(false);
   const [titleDraft,setTitleDraft]=useState("");
   const [saved,setSaved]=useState(false);
-  const [saveFailed,setSaveFailed]=useState(false);
+  const [saveFailed,setSaveFailed]=useState(false); // the SHARED online copy didn't update
+  const [deviceSaveError,setDeviceSaveError]=useState(bootError||"");
+  useEffect(()=>{
+    const bad=e=>setDeviceSaveError(e.detail||"Could not save on this device.");
+    const ok=()=>setDeviceSaveError("");
+    window.addEventListener("goliathon-save-failed",bad);window.addEventListener("goliathon-save-ok",ok);
+    return()=>{window.removeEventListener("goliathon-save-failed",bad);window.removeEventListener("goliathon-save-ok",ok);};
+  },[]);
   const isSavedRef=useRef(false);
+  // Change one case's own fields (shared, online copy flags, chat history).
+  const patchCase=useCallback((id,fields)=>{
+    setCases(prev=>{const u=prev.map(c=>c.id===id?{...c,...fields}:c);saveCases(u);return u;});
+  },[]);
 
   // Check DB for existing save on mount — if this case already exists in
   // Supabase (from a previous session, before a refresh wiped local React
@@ -1866,26 +1918,48 @@ export default function GoliathonApp(){
     }
   },[activeCase]);
   const [notOwnerHere,setNotOwnerHere]=useState(false);
+  // Cases are kept on this device. An online copy exists only if the person
+  // shared the case, or from before this change (an "earlier online copy").
+  // For an earlier copy: if it holds more than this device, bring it onto
+  // the device first (the old browser storage could fill up silently), and
+  // its chat history too. Nothing online is deleted without the person
+  // choosing to.
   useEffect(()=>{
     if(!shareId||!activeCase?.ownerKey)return;
     if(window.location.pathname.startsWith('/dossier/'))return; // someone else's shared case is on screen
+    if(activeCase.onlineChecked&&!activeCase.shared&&!activeCase.onlineLegacy)return; // known: nothing online
     let cancelled=false;
     setNotOwnerHere(false);
+    const caseId=activeCase.id;
     (async()=>{
       try{
-        const existing=await loadDossierFromDb(shareId,true);
-        if(!cancelled&&existing){
-          isSavedRef.current=true;
-          setSaved(true);
-          if(existing.has_owner&&!existing.is_owner){setNotOwnerHere(true);}
-          else if(!existing.has_owner){
-            // Saved before owner keys: record this device's key (one-time claim).
-            try{await fetch("/api/dossier",{method:"PUT",headers:ownerHeaders({"Content-Type":"application/json"}),body:JSON.stringify({share_id:shareId})});}catch{}
-          }
+        const r=await fetch(`/api/dossier?share_id=${encodeURIComponent(shareId)}`,{headers:ownerHeaders()});
+        if(cancelled)return;
+        if(!r.ok&&r.status!==404)return; // can't tell right now: try again next time
+        const existing=r.ok?await r.json():null;
+        if(cancelled)return;
+        if(!existing){patchCase(caseId,{onlineChecked:true,onlineLegacy:false,...(activeCase.shared?{shared:false}:{})});return;}
+        isSavedRef.current=true;
+        if(existing.has_owner&&!existing.is_owner){setNotOwnerHere(true);return;}
+        if(!existing.has_owner){
+          // Saved before owner keys: record this device's key (one-time claim).
+          try{await fetch("/api/dossier",{method:"PUT",headers:ownerHeaders({"Content-Type":"application/json"}),body:JSON.stringify({share_id:shareId})});}catch{}
         }
+        const fields={onlineChecked:true};
+        if(!activeCase.shared)fields.onlineLegacy=true;
+        const local=activeCase.dossier;
+        const count=d=>((d?.evidence||[]).length+(d?.timeline||[]).length);
+        if(!local||count(existing)>count(local)){
+          const {share_id:_s,owner_key_hash:_h,is_owner:_o,has_owner:_ho,share_enabled:_se,created_at:_c,updated_at:_u,id:_id,...online}=existing;
+          fields.dossier={...(local||{}),...online};
+          fields.title=online.case_title||activeCase.title;
+        }
+        if(!Array.isArray(activeCase.chat)){
+          try{const r=await fetch(`/api/case-chat?caseId=${encodeURIComponent(shareId)}`,{headers:ownerHeaders()});const j=await r.json();if(Array.isArray(j.messages))fields.chat=j.messages.map(m=>({id:m.id,role:m.role,content:m.content}));}catch{}
+        }
+        if(!cancelled)patchCase(caseId,fields);
       }catch{
-        // Silently ignore — if the check fails, the user can still save
-        // manually as before; this is a convenience check, not required.
+        // Offline or the check failed: the case on this device is unaffected.
       }
     })();
     return ()=>{cancelled=true;};
@@ -1907,11 +1981,14 @@ export default function GoliathonApp(){
     // Every save keeps the timeline in date order (including manual edits).
     const newDossier=incoming&&Array.isArray(incoming.timeline)?{...incoming,timeline:sortTimeline(incoming.timeline)}:incoming;
     const updated=cases.map(c=>c.id===activeId?{...c,dossier:newDossier,title:newDossier.case_title||c.title}:c);
-    updateCases(updated);setSaved(false);setSaveFailed(false);
+    updateCases(updated);setSaved(true);setSaveFailed(false);
+    // Saved on this device (above). The online copy is updated only while
+    // the person is sharing the case, so the link shows the latest version.
+    if(!activeCase?.shared)return;
     const {burden_of_proof_letter:_bpl,...dossierForDb}=newDossier;
-    try{await saveDossierToDb({...dossierForDb,share_id:shareId},isSavedRef.current);isSavedRef.current=true;setSaved(true);}
-    catch(e){console.error("Save error:",e);setSaveFailed(true);if(e.code==="not_owner")setNotOwnerHere(true);}
-  },[cases,activeId,shareId,updateCases]);
+    try{await saveDossierToDb({...dossierForDb,share_id:shareId},isSavedRef.current);isSavedRef.current=true;}
+    catch(e){console.error("Share update error:",e);setSaveFailed(true);if(e.code==="not_owner")setNotOwnerHere(true);}
+  },[cases,activeId,shareId,updateCases,activeCase?.shared]);
 
   // Cases saved before 29 Oct 2026 may have entries out of order: fix on open.
   useEffect(()=>{
@@ -1923,7 +2000,7 @@ export default function GoliathonApp(){
     const updated=[...cases,c];updateCases(updated);setActiveId(c.id);isSavedRef.current=false;setSaved(false);
   },[cases,updateCases,setActiveId]);
 
-  const handleSwitchCase=useCallback((id)=>{setActiveId(id);isSavedRef.current=false;setSaved(false);},[setActiveId]);
+  const handleSwitchCase=useCallback((id)=>{setActiveId(id);isSavedRef.current=false;setSaved(false);setSaveFailed(false);},[setActiveId]);
 
   const handleClearAll=useCallback(async()=>{
     const old=cases;
@@ -1948,7 +2025,18 @@ export default function GoliathonApp(){
     const blob=new Blob([JSON.stringify(session,null,2)],{type:"application/json"});
     const url=URL.createObjectURL(blob);const a=document.createElement("a");
     a.href=url;a.download=`Goliathon_${(dossier?.case_title||"session").replace(/[^a-z0-9]/gi,"_")}_${new Date().toISOString().slice(0,10)}.json`;a.click();URL.revokeObjectURL(url);
+    try{localStorage.setItem("goliathon_last_backup",String(Date.now()));localStorage.removeItem("goliathon_backup_snooze");}catch{}
+    setBackupTick(t=>t+1);
   },[dossier,cases,activeId]);
+  // A gentle reminder to keep a backup file: shown when a case has evidence
+  // and there's been no Save in 14 days (or ever), unless snoozed.
+  const [backupTick,setBackupTick]=useState(0);
+  const showBackupNudge=useMemo(()=>{
+    if(!(dossier?.evidence||[]).length)return false;
+    let last=0,snooze=0;try{last=+localStorage.getItem("goliathon_last_backup")||0;snooze=+localStorage.getItem("goliathon_backup_snooze")||0;}catch{}
+    const now=Date.now();return now-last>14*864e5&&now>snooze;
+  },[dossier,backupTick]);
+  const snoozeBackup=useCallback(()=>{try{localStorage.setItem("goliathon_backup_snooze",String(Date.now()+3*864e5));}catch{}setBackupTick(t=>t+1);},[]);
 
   const handleRestoreLocal=useCallback((e)=>{
     const file=e.target.files[0];if(!file)return;
@@ -1970,10 +2058,11 @@ export default function GoliathonApp(){
   },[cases,activeId,updateCases,setActiveId]);
 
   const handleDeleteDossier=useCallback(async()=>{
-    if(!window.confirm("Permanently delete this dossier from the shared database? The share link will stop working."))return;
-    await deleteDossierFromDb(shareId);
-    const updated=cases.map(c=>c.id===activeId?{...c,dossier:null,savedToDb:false}:c);
-    updateCases(updated);setSaved(false);isSavedRef.current=false;alert("Dossier deleted from database.");
+    if(!window.confirm("Delete this case's contents? This clears it from this device and deletes any online copy, its chat and any stored files. Any share link will stop working. If you might need it again, use Save first."))return;
+    const ok=await deleteDossierFromDb(shareId);
+    const updated=cases.map(c=>c.id===activeId?{...c,dossier:null,chat:[],shared:false,onlineLegacy:false,onlineChecked:true}:c);
+    updateCases(updated);setSaved(false);isSavedRef.current=false;
+    if(!ok)alert("The case was cleared from this device, but the online copy could not be deleted just now. Please try again later, or email us for help.");
   },[shareId,cases,activeId,updateCases]);
 
   const handleEditEvidence=useCallback((index,updated)=>{
@@ -2299,18 +2388,18 @@ export default function GoliathonApp(){
           <CaseSwitcher cases={cases} activeId={activeId} onSwitch={handleSwitchCase} onNew={handleNewCase} onDelete={handleDeleteCase} onClearAll={handleClearAll}/>
         </div>
         <div style={{display:"flex",gap:6,marginBottom:10,flexWrap:"wrap",alignItems:"center"}}>
-          {saved&&<Tag color="#7e9e82">✓ Saved</Tag>}
-          {saveFailed&&<Tag color="#e57373">⚠ Not saved to cloud — sharing may not work. Try Save again.</Tag>}
+          {dossier&&!deviceSaveError&&<Tag color="#7e9e82">✓ Saved on this device</Tag>}
+          {activeCase?.shared&&<Tag color={YELLOW}>🔗 Shared</Tag>}
+          {deviceSaveError&&<Tag color="#e57373">⚠ Not saved on this device. Use 💾 Save now to keep a copy.</Tag>}
+          {saveFailed&&<Tag color="#e57373">⚠ Your share link isn't showing the latest changes. Open Share to try again.</Tag>}
           <Btn small variant="subtle" onClick={handleSaveLocal}>💾 Save</Btn>
           <label style={{cursor:"pointer"}}><Btn small variant="subtle" onClick={()=>restoreRef.current?.click()}>📂 Restore</Btn><input ref={restoreRef} type="file" accept=".json" style={{display:"none"}} onChange={handleRestoreLocal}/></label>
           {dossier&&<Btn small variant="subtle" onClick={handleReset}>↺ Reset</Btn>}
           {dossier&&<Btn small danger onClick={handleDeleteDossier}>🗑 Delete</Btn>}
-          {dossier&&<Btn small variant="ghost" onClick={async()=>{
-            try{const {burden_of_proof_letter:_bpl,...dForDb}=dossier;await saveDossierToDb({...dForDb,share_id:shareId},isSavedRef.current);isSavedRef.current=true;setSaved(true);setSaveFailed(false);setShowShare(true);}
-            catch(e){setSaveFailed(true);alert("Could not save to the cloud before sharing. Please check your connection and try again.\n\n"+e.message);}
-          }}>🔗 Share</Btn>}
+{dossier&&<Btn small variant="ghost" onClick={()=>setShowShare(true)}>🔗 Share</Btn>}
           {dossier&&<Btn small onClick={()=>setShowDownload(true)}>↓ Download</Btn>}
         </div>
+        {showBackupNudge&&<div role="status" style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",background:"#002a57",border:`1px solid ${YELLOW}60`,color:LIGHT,borderRadius:8,padding:"8px 12px",marginBottom:10,fontSize:12,lineHeight:1.6}}><span style={{flex:1,minWidth:220}}><b style={{color:WHITE}}>Keep a backup of your case.</b> It's kept on this device only, so if the device is lost or the browser is cleared, it goes with it.</span><Btn small onClick={handleSaveLocal}>💾 Save a copy</Btn><Btn small variant="subtle" onClick={snoozeBackup}>Later</Btn></div>}
       </div>
     </div>
 
@@ -2474,7 +2563,7 @@ export default function GoliathonApp(){
         onSaveCaseSetup={cs=>updateDossier({...dossier,case_setup:cs})}
         onSaveDeadlines={dl=>updateDossier({...dossier,deadlines:dl})}
         caseId={activeId}
-        chat={saved?<CaseChat caseId={shareId} caseSetup={dossier.case_setup}/>:<p style={{margin:0,fontSize:12,color:"#7a96b0",lineHeight:1.7}}>Save this case to start chatting with it.</p>}/>}
+        chat={<CaseChat key={activeCase.id} caseId={shareId} caseSetup={dossier.case_setup} dossier={dossier} history={activeCase.chat||[]} onHistory={h=>patchCase(activeCase.id,{chat:h})}/>}/>}
     </div>
 
     <div style={{borderTop:`1px solid ${BORDER}`,padding:"14px 20px",textAlign:"center",marginTop:20}}>
@@ -2499,8 +2588,9 @@ export default function GoliathonApp(){
       </div>
     )}
 
-    {showShare&&<ShareModal shareId={shareId} onClose={()=>setShowShare(false)}/>}
+    {showShare&&<ShareModal shareId={shareId} dossier={dossier} shared={!!activeCase?.shared} legacy={!!activeCase?.onlineLegacy} onChange={f=>{patchCase(activeCase.id,f);setSaveFailed(false);}} onClose={()=>setShowShare(false)}/>}
     {showSupport&&<SupportPanel onClose={()=>setShowSupport(false)}/>}
+    {!readOnly&&activeCase?.onlineLegacy&&!activeCase?.shared&&!notOwnerHere&&<div role="status" style={{position:"fixed",bottom:16,left:"50%",transform:"translateX(-50%)",background:"#002a57",border:`1px solid ${YELLOW}80`,color:LIGHT,borderRadius:10,padding:"12px 16px",maxWidth:600,width:"92%",fontSize:13,lineHeight:1.6,zIndex:890}}><b style={{color:WHITE}}>Your case is now kept on this device.</b> There's still an online copy of it from before. If you haven't shared this case with anyone, you can delete that copy. <button onClick={()=>setShowShare(true)} style={{marginLeft:6,background:"none",border:"none",color:YELLOW,textDecoration:"underline",cursor:"pointer",fontSize:13}}>Choose what to do</button></div>}
     {notOwnerHere&&<div role="alert" style={{position:"fixed",bottom:16,left:"50%",transform:"translateX(-50%)",background:"#3d1f00",border:"1px solid #c98a2e",color:"#ffe2b8",borderRadius:10,padding:"12px 16px",maxWidth:560,width:"92%",fontSize:13,lineHeight:1.6,zIndex:900}}><b>Changes on this device aren't being saved online.</b> This case was set up on another device, which holds its key. Your work here is kept in this browser. To carry on with the online copy, use the device you started on, or open the saved case file from that device here (Restore). <button onClick={()=>setNotOwnerHere(false)} style={{marginLeft:6,background:"none",border:"none",color:"#ffe2b8",textDecoration:"underline",cursor:"pointer",fontSize:13}}>Dismiss</button></div>}
     {showDownload&&dossier&&<DownloadModal dossier={dossier} onClose={()=>setShowDownload(false)}/>}
     {editingEvidence!==null&&dossier?.evidence?.[editingEvidence]&&(<EditEvidenceModal item={dossier.evidence[editingEvidence]} index={editingEvidence} onSave={handleEditEvidence} onDelete={handleDeleteEvidence} onClose={()=>setEditingEvidence(null)}/>)}

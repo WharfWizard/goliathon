@@ -18,6 +18,24 @@ const MAX_HISTORY_MESSAGES = 20;
 // point, not a carefully measured figure - worth tuning against real usage
 // data once you can see actual per-message cost in the Anthropic console.
 const MAX_MESSAGES_PER_CASE_PER_DAY = 30;
+// Largest case the device may send with a question (characters of JSON).
+const MAX_CASE_CHARS = 2_500_000;
+
+// The conversation sent by the device: user/assistant turns only, plain
+// text, joined where two turns in a row come from the same side.
+function cleanHistory(h) {
+  if (!Array.isArray(h)) return [];
+  const out = [];
+  for (const m of h.slice(-60)) {
+    if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+    const content = typeof m.content === 'string' ? m.content.slice(0, 20000) : '';
+    if (!content.trim()) continue;
+    const last = out[out.length - 1];
+    if (last && last.role === m.role) last.content += '\n\n' + content;
+    else out.push({ role: m.role, content });
+  }
+  return out;
+}
 
 // Locked down (28 Oct 2026): origin check, member's own key or shared
 // allowance (lib/ai-key.js), token-only usage logging ("GOLIATHON_USAGE").
@@ -90,7 +108,10 @@ export default async function handler(req, res) {
   }
 
   // --- POST: send a message, stream back Claude's reply. ---
-  const { caseId, message, caseSetup } = req.body || {};
+  const { caseId, message, caseSetup, caseData: deviceCase, history: deviceHistory } = req.body || {};
+  // Device mode: the case and its conversation are kept on the person's
+  // device and sent with each question. Nothing is stored here.
+  const deviceMode = deviceCase && typeof deviceCase === 'object' && !Array.isArray(deviceCase);
   if (!caseId || !message) {
     return res.status(400).json({ error: 'caseId and message are required' });
   }
@@ -105,78 +126,105 @@ export default async function handler(req, res) {
     return res.status(resolved.error.status).json({ error: resolved.error.message, code: resolved.error.code });
   }
 
+  let systemPrompt, trimmedHistory, insertedUser = null;
+  if (deviceMode) {
+    if (JSON.stringify(deviceCase).length > MAX_CASE_CHARS) {
+      return res.status(413).json({ error: 'This case is too large to chat about in one go. Try asking about one part of it, or remove items you no longer need.' });
+    }
+    // Daily limit on the shared allowance, counted without storing any words.
+    if (!resolved.ownKey) {
+      const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+      const { count, error: usageError } = await supabase
+        .from('chat_usage').select('case_id', { count: 'exact', head: true })
+        .eq('case_id', caseId).gte('created_at', oneDayAgo);
+      if (!usageError && count !== null && count >= MAX_MESSAGES_PER_CASE_PER_DAY) {
+        return res.status(429).json({
+          code: 'chat_daily_limit',
+          error: `You've reached today's chat limit for this case on the shared allowance (${MAX_MESSAGES_PER_CASE_PER_DAY} messages). It resets as earlier messages age past 24 hours. If you'd like to carry on now, you can use your own Anthropic key.`,
+        });
+      }
+      if (!usageError) await supabase.from('chat_usage').insert({ case_id: caseId });
+    }
+    systemPrompt = buildCaseContextPrompt({ ...deviceCase, case_setup: cleanCaseSetup(deviceCase.case_setup || caseSetup) });
+    trimmedHistory = cleanHistory(deviceHistory).slice(-MAX_HISTORY_MESSAGES);
+    while (trimmedHistory.length && trimmedHistory[0].role !== 'user') trimmedHistory.shift();
+    while (trimmedHistory.length && trimmedHistory[trimmedHistory.length - 1].role === 'user') trimmedHistory.pop();
+  } else {
   // 1. Check the per-case daily limit before doing anything expensive.
-  const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-  const { count: recentCount, error: countError } = await supabase
-    .from('case_chat_messages')
-    .select('id', { count: 'exact', head: true })
-    .eq('case_id', caseId)
-    .eq('role', 'user')
-    .gte('created_at', oneDayAgo);
+    const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const { count: recentCount, error: countError } = await supabase
+      .from('case_chat_messages')
+      .select('id', { count: 'exact', head: true })
+      .eq('case_id', caseId)
+      .eq('role', 'user')
+      .gte('created_at', oneDayAgo);
 
-  if (countError) {
-    return res.status(500).json({ error: 'Failed to check usage limit' });
+    if (countError) {
+      return res.status(500).json({ error: 'Failed to check usage limit' });
+    }
+
+    if (!resolved.ownKey && recentCount !== null && recentCount >= MAX_MESSAGES_PER_CASE_PER_DAY) {
+      return res.status(429).json({
+        code: 'chat_daily_limit',
+        error: `You've reached today's chat limit for this case on the shared allowance (${MAX_MESSAGES_PER_CASE_PER_DAY} messages). It resets as earlier messages age past 24 hours. If you'd like to carry on now, you can use your own Anthropic key.`,
+      });
+    }
+
+    // 2. Load the case's dossier + evidence + timeline
+    const { data: caseData, error: caseError } = await supabase
+      .from('dossiers')
+      .select('*')
+      .eq('share_id', caseId)
+      .single();
+
+    if (caseError || !caseData) {
+      return res.status(404).json({ error: 'Case not found' });
+    }
+
+    // 3. Load prior chat history for this case (full history - used for the
+    // UI/edit/delete elsewhere; only trimmed at the point we build the
+    // request to Claude, below).
+    const { data: history, error: historyError } = await supabase
+      .from('case_chat_messages')
+      .select('role, content')
+      .eq('case_id', caseId)
+      .order('created_at', { ascending: true });
+
+    if (historyError) {
+      return res.status(500).json({ error: 'Failed to load chat history' });
+    }
+
+    // 4. Save the incoming user message and capture its id, so we can send it
+    // back to the client for future edit/delete.
+    const { data: insertedUserRow, error: insertUserError } = await supabase
+      .from('case_chat_messages')
+      .insert({ case_id: caseId, role: 'user', content: message })
+      .select('id')
+      .single();
+
+    if (insertUserError) {
+      return res.status(500).json({ error: 'Failed to save message' });
+    }
+    insertedUser = insertedUserRow;
+
+    // 5. Build the system prompt from case context, marked as cacheable.
+    // Anthropic caches everything up to and including the block carrying
+    // cache_control - since the case context is identical on every turn of a
+    // session, this means only the FIRST message in a session pays full
+    // price for it; every message within the following 5 minutes (the cache
+    // lifetime, refreshed on each use) reads it back at a large discount
+    // instead of reprocessing it. Minimum cacheable size is ~1024 tokens,
+    // which this prompt comfortably exceeds once evidence and timeline data
+    // are included.
+    // The case set-up lives in the browser until the dossiers table has a
+    // column for it, so the browser sends it with each message.
+  
+    systemPrompt = buildCaseContextPrompt({ ...caseData, case_setup: caseData.case_setup || cleanCaseSetup(caseSetup) });
+    trimmedHistory = history.slice(-MAX_HISTORY_MESSAGES);
   }
-
-  if (!resolved.ownKey && recentCount !== null && recentCount >= MAX_MESSAGES_PER_CASE_PER_DAY) {
-    return res.status(429).json({
-      code: 'chat_daily_limit',
-      error: `You've reached today's chat limit for this case on the shared allowance (${MAX_MESSAGES_PER_CASE_PER_DAY} messages). It resets as earlier messages age past 24 hours. If you'd like to carry on now, you can use your own Anthropic key.`,
-    });
-  }
-
-  // 2. Load the case's dossier + evidence + timeline
-  const { data: caseData, error: caseError } = await supabase
-    .from('dossiers')
-    .select('*')
-    .eq('share_id', caseId)
-    .single();
-
-  if (caseError || !caseData) {
-    return res.status(404).json({ error: 'Case not found' });
-  }
-
-  // 3. Load prior chat history for this case (full history - used for the
-  // UI/edit/delete elsewhere; only trimmed at the point we build the
-  // request to Claude, below).
-  const { data: history, error: historyError } = await supabase
-    .from('case_chat_messages')
-    .select('role, content')
-    .eq('case_id', caseId)
-    .order('created_at', { ascending: true });
-
-  if (historyError) {
-    return res.status(500).json({ error: 'Failed to load chat history' });
-  }
-
-  // 4. Save the incoming user message and capture its id, so we can send it
-  // back to the client for future edit/delete.
-  const { data: insertedUser, error: insertUserError } = await supabase
-    .from('case_chat_messages')
-    .insert({ case_id: caseId, role: 'user', content: message })
-    .select('id')
-    .single();
-
-  if (insertUserError) {
-    return res.status(500).json({ error: 'Failed to save message' });
-  }
-
-  // 5. Build the system prompt from case context, marked as cacheable.
-  // Anthropic caches everything up to and including the block carrying
-  // cache_control - since the case context is identical on every turn of a
-  // session, this means only the FIRST message in a session pays full
-  // price for it; every message within the following 5 minutes (the cache
-  // lifetime, refreshed on each use) reads it back at a large discount
-  // instead of reprocessing it. Minimum cacheable size is ~1024 tokens,
-  // which this prompt comfortably exceeds once evidence and timeline data
-  // are included.
-  // The case set-up lives in the browser until the dossiers table has a
-  // column for it, so the browser sends it with each message.
-  const systemPrompt = buildCaseContextPrompt({ ...caseData, case_setup: caseData.case_setup || cleanCaseSetup(caseSetup) });
 
   // 6. Trim history to the most recent MAX_HISTORY_MESSAGES entries before
   // sending - see that constant's comment above for why.
-  const trimmedHistory = history.slice(-MAX_HISTORY_MESSAGES);
 
   // 7. Call Anthropic's API directly with stream: true
   let anthropicResponse;
@@ -219,7 +267,7 @@ export default async function handler(req, res) {
 
   // Tell the client the user message's id right away, so it can attach it
   // to the message it already rendered optimistically.
-  res.write(`data: ${JSON.stringify({ userMessageId: insertedUser.id })}\n\n`);
+  if (insertedUser) res.write(`data: ${JSON.stringify({ userMessageId: insertedUser.id })}\n\n`);
 
   const reader = anthropicResponse.body.getReader();
   const decoder = new TextDecoder();
@@ -272,8 +320,9 @@ export default async function handler(req, res) {
       }
     }
 
-    // 9. Save the assistant's full response and send its id back too.
-    const { data: insertedAssistant } = await supabase
+    // 9. Save the assistant's full response and send its id back too
+    // (older cases only; in device mode the device keeps the reply).
+    const { data: insertedAssistant } = deviceMode ? { data: null } : await supabase
       .from('case_chat_messages')
       .insert({ case_id: caseId, role: 'assistant', content: fullResponse })
       .select('id')
@@ -288,7 +337,7 @@ export default async function handler(req, res) {
     res.write('data: [DONE]\n\n');
     res.end();
   } catch (e) {
-    if (fullResponse) {
+    if (fullResponse && !deviceMode) {
       await supabase.from('case_chat_messages').insert({
         case_id: caseId,
         role: 'assistant',

@@ -9,61 +9,46 @@ const NAVY = "#00274d", YELLOW = "#ffc72c", WHITE = "#ffffff", PANEL = "#002a57"
 // Replies are shown through the shared FormattedText component, which
 // renders lists, bold and tables properly and strips any other markdown.
 
-// Chat-with-case panel. Renders inline within the dossier view (as a Panel
-// child) once a case has been saved. Streams responses from /api/case-chat,
-// loads prior history on mount, and lets the user edit or delete their own
-// messages (edit removes the message and its reply, then refills the input
-// so it can be resent — matching how most chat tools handle "edit").
+// Chat-with-case panel. The conversation is kept on this device, with the
+// case (history / onHistory). Each question is sent with the case and the
+// recent conversation; Goliathon's server passes them to the AI and keeps
+// nothing. Edit removes a message and its reply, then refills the input.
 // Starts a practice hearing: the AI asks one question at a time and
 // challenges unsupported points (AEGIS guide, section 13).
 const PRACTICE_HEARING = "Let's practise a hearing. Act as a fair but searching judge or decision-maker, using only the evidence in this case. Ask me one question at a time and wait for my answer. Challenge anything I say that the evidence doesn't support, ask me where my evidence is, and include the difficult questions the other side might raise. Start with: what am I asking you to do, and why do you have the power to do it? When I say 'stop', tell me what I need to understand better.";
 
-export default function CaseChat({ caseId, caseSetup }) {
-  const [messages, setMessages] = useState([]); // { id, role, content }
+// Only what the AI needs from the case (matches the server's prompt).
+const CASE_FIELDS = ["case_title", "overview", "timeline", "evidence", "witness_statement", "decision_summary", "key_questions", "institution_response", "next_steps", "case_setup"];
+function caseForChat(d) {
+  const out = {};
+  for (const k of CASE_FIELDS) if (d && d[k] != null) out[k] = d[k];
+  return out;
+}
+const newId = () => (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(36).slice(2));
+
+export default function CaseChat({ caseId, caseSetup, dossier, history, onHistory }) {
+  const [messages, setMessages] = useState(() => (Array.isArray(history) ? history : [])); // { id, role, content }
   const [input, setInput] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
   const [error, setError] = useState("");
-  const [loadingHistory, setLoadingHistory] = useState(true);
+  const loadingHistory = false;
   const [hoveredId, setHoveredId] = useState(null);
   const bottomRef = useRef(null);
   const inputRef = useRef(null);
+  const onHistoryRef = useRef(onHistory);
+  onHistoryRef.current = onHistory;
 
-  // Load existing history when the panel mounts (or the case changes).
+  // Keep the conversation with the case on this device whenever it settles.
+  const firstRun = useRef(true);
   useEffect(() => {
-    if (!caseId) return;
-    let cancelled = false;
-    setLoadingHistory(true);
-    fetch(`/api/case-chat?caseId=${encodeURIComponent(caseId)}`, { headers: ownerHeaders() })
-      .then((r) => r.json())
-      .then((data) => {
-        if (cancelled) return;
-        if (Array.isArray(data.messages)) {
-          setMessages(data.messages.map((m) => ({ id: m.id, role: m.role, content: m.content })));
-        }
-      })
-      .catch(() => {
-        // Silently ignore — the chat still works for new messages even if
-        // history fails to load; not worth blocking on.
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingHistory(false);
-      });
-    return () => { cancelled = true; };
-  }, [caseId]);
+    if (firstRun.current) { firstRun.current = false; return; }
+    if (isStreaming) return;
+    onHistoryRef.current?.(messages.filter((m) => m.content && !m.failed).map(({ id, role, content }) => ({ id, role, content })));
+  }, [messages, isStreaming]);
 
-  async function deleteMessage(id) {
+  function deleteMessage(id) {
     if (!id) return;
     setMessages((prev) => prev.filter((m) => m.id !== id));
-    try {
-      await fetch("/api/case-chat", {
-        method: "DELETE",
-        headers: ownerHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ caseId, messageId: id }),
-      });
-    } catch {
-      // If the delete fails server-side, the message will simply reappear
-      // next time history is reloaded — acceptable, not worth a retry loop.
-    }
   }
 
   async function handleEdit(msg, index) {
@@ -79,17 +64,6 @@ export default function CaseChat({ caseId, caseSetup }) {
     setInput(msg.content);
     inputRef.current?.focus();
 
-    for (const id of idsToDelete) {
-      try {
-        await fetch("/api/case-chat", {
-          method: "DELETE",
-          headers: ownerHeaders({ "Content-Type": "application/json" }),
-          body: JSON.stringify({ caseId, messageId: id }),
-        });
-      } catch {
-        // Same reasoning as deleteMessage above.
-      }
-    }
   }
 
   async function sendMessage(preset) {
@@ -98,8 +72,9 @@ export default function CaseChat({ caseId, caseSetup }) {
 
     setError("");
     if (typeof preset !== "string") setInput("");
-    setMessages((prev) => [...prev, { id: null, role: "user", content: text }]);
-    setMessages((prev) => [...prev, { id: null, role: "assistant", content: "" }]);
+    const prior = messages.filter((m) => m.content && !m.failed).slice(-20).map(({ role, content }) => ({ role, content }));
+    setMessages((prev) => [...prev, { id: newId(), role: "user", content: text }]);
+    setMessages((prev) => [...prev, { id: newId(), role: "assistant", content: "" }]);
     setIsStreaming(true);
 
     try {
@@ -107,7 +82,7 @@ export default function CaseChat({ caseId, caseSetup }) {
       const response = await fetch("/api/case-chat", {
         method: "POST",
         headers: ownerHeaders(aiHeaders({ "Content-Type": "application/json" })),
-        body: JSON.stringify({ caseId, message: text, caseSetup: caseSetup || null }),
+        body: JSON.stringify({ caseId, message: text, caseSetup: caseSetup || null, caseData: caseForChat(dossier), history: prior }),
       });
 
       if (!response.ok) {
@@ -159,6 +134,7 @@ export default function CaseChat({ caseId, caseSetup }) {
                 next[next.length - 1] = {
                   ...next[next.length - 1],
                   content: `Something went wrong: ${parsed.error}`,
+                  failed: true,
                 };
                 return next;
               });
@@ -208,6 +184,7 @@ export default function CaseChat({ caseId, caseSetup }) {
         next[next.length - 1] = {
           ...next[next.length - 1],
           content: e.message || "Something went wrong sending that message. Please try again.",
+          failed: true,
         };
         return next;
       });

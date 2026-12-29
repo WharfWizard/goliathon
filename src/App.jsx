@@ -24,7 +24,7 @@ const SYSTEM=`You are the Goliathon AI created by Steve Conley, Founder of Get S
 // cloud once the table has a column for each (one SQL line, see the pull
 // request); until then the save retries without them and they stay in this
 // browser's copy of the case, so the rest of the case still saves.
-const OPTIONAL_DB_FIELDS=["allegations","case_setup","deadlines"];
+const OPTIONAL_DB_FIELDS=["allegations","case_setup","deadlines","issues"];
 let dbHasOptionalFields=null; // null = not yet known this session
 async function sendDossier(payload,isUpdate){
   if(isUpdate){
@@ -565,6 +565,7 @@ async function downloadPdf(sectionKey,dossier){
     evidence:{title:`Evidence Library — ${(dossier.evidence||[]).length} ${(dossier.evidence||[]).length===1?"Item":"Items"}`,data:()=>(dossier.evidence||[]).map((e,i)=>({type:"evidence",num:i+1,title:e.title,date:e.date,docType:e.type,summary:e.summary,factsObserved:withAttachmentNotes(e,i+1),significance:e.significance,redFlags:e.red_flags}))},
     nextsteps:{title:"Next Steps",data:()=>[{type:"body",text:dossier.next_steps||"No next steps available."}]},
     deadlines:{title:"Case Set-up and Deadlines",data:()=>[{type:"body",text:caseSetupPdfText(dossier.case_setup)},...deadlinePdfItems(dossier)]},
+    issues:{title:"Issues in This Case",data:()=>issuesPdfItems(dossier.issues)},
     institutionresponse:{title:"The Strongest Answer to Your Case",data:()=>[{type:"body",text:(dossier.institution_response?"Based strictly on the evidence filed so far:\n\n"+dossier.institution_response:"Not yet generated.")+"\n\n"+AI_DISCLAIMER_PDF_TEXT}]},
     keyquestions:{title:"Key Questions in This Case",data:()=>[{type:"body",text:(dossier.key_questions||"No key questions identified yet.")+"\n\n"+AI_DISCLAIMER_PDF_TEXT}]},
     decisionsummary:{title:"Decision-Maker Summary",data:()=>[{type:"body",text:(dossier.decision_summary||"Decision-Maker Summary not yet generated.")+"\n\n"+AI_DISCLAIMER_PDF_TEXT}]},
@@ -573,6 +574,7 @@ async function downloadPdf(sectionKey,dossier){
       items.push({type:"sectionHeader",title:"Case Overview"});
       items.push({type:"body",text:dossier.overview||""});
       if(hasSetupOrDeadlines(dossier)){items.push({type:"sectionHeader",title:"Case Set-up and Deadlines"});items.push({type:"body",text:caseSetupPdfText(dossier.case_setup)});items.push(...deadlinePdfItems(dossier));}
+      if((dossier.issues?.items||[]).length){items.push({type:"sectionHeader",title:"Issues in This Case"});items.push(...issuesPdfItems(dossier.issues));}
       items.push({type:"sectionHeader",title:"Chronological Timeline"});
       sortTimeline(dossier.timeline||[]).forEach((t,i)=>items.push({type:"timeline",num:i+1,date:t.date||"Date unknown",event:t.event,evidence:t.evidence}));
       items.push({type:"sectionHeader",title:"Draft Chronology (not a witness statement)"});
@@ -587,6 +589,7 @@ async function downloadPdf(sectionKey,dossier){
     }},
   };
 
+  if(/^issue:\d+$/.test(sectionKey)){const n=+sectionKey.split(":")[1];const x=dossier.issues?.items?.[n];if(x)sections[sectionKey]={title:`Issue ${n+1}: ${x.title}`,data:()=>issuesPdfItems(dossier.issues,n)};}
   const sec=sections[sectionKey];
   let y=pdfAddHeader(doc,logoB64,caseTitle,sec.title);
   y+=4;
@@ -756,13 +759,13 @@ function caseStrength(d){if(!d)return 0;let s=0;s+=Math.min((d.evidence||[]).len
 
 // UI
 function Spinner({small=false}){return(<span style={{display:"inline-flex",gap:4,alignItems:"center"}}>{[0,1,2].map(i=><span key={i} style={{width:small?5:7,height:small?5:7,background:YELLOW,borderRadius:"50%",display:"inline-block",animation:`pulse 1.2s ease-in-out ${i*0.2}s infinite`}}/>)}</span>);}
-function Btn({children,onClick,disabled,variant="primary",small=false,fullWidth=false,danger=false}){
+function Btn({children,onClick,disabled,variant="primary",small=false,fullWidth=false,danger=false,...rest}){
   const base={borderRadius:8,fontFamily:"'Poppins', sans-serif",fontWeight:700,cursor:disabled?"not-allowed":"pointer",opacity:disabled?0.4:1,transition:"all 0.2s",border:"none",letterSpacing:0.5,display:"inline-flex",alignItems:"center",gap:6,whiteSpace:"nowrap"};
   const v=danger?{background:"#c0392b20",color:"#e57373",border:"1px solid #e5737340",padding:small?"6px 14px":"10px 22px",fontSize:small?11:13}:
     variant==="primary"?{background:YELLOW,color:NAVY,padding:small?"7px 16px":"11px 24px",fontSize:small?12:13}:
     variant==="ghost"?{background:"transparent",color:YELLOW,border:`1px solid ${YELLOW}50`,padding:small?"6px 14px":"10px 22px",fontSize:small?11:13}:
     {background:PANEL,color:LIGHT,border:`1px solid ${BORDER}`,padding:small?"6px 14px":"10px 22px",fontSize:small?11:13};
-  return <button onClick={onClick} disabled={disabled} style={{...base,...v,width:fullWidth?"100%":"auto"}}>{children}</button>;
+  return <button {...rest} onClick={onClick} disabled={disabled} style={{...base,...v,width:fullWidth?"100%":"auto"}}>{children}</button>;
 }
 function Panel({title,icon,children,action}){return(<div style={{background:PANEL,border:`1px solid ${BORDER}`,borderRadius:12,overflow:"hidden",marginBottom:16}}><div style={{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"14px 20px",borderBottom:`1px solid ${BORDER}`,background:"#001e3d"}}><div style={{display:"flex",alignItems:"center",gap:10}}><span style={{fontSize:18}}>{icon}</span><span style={{fontFamily:"'Poppins', sans-serif",fontWeight:700,fontSize:14,color:WHITE}}>{title}</span></div>{action}</div><div style={{padding:20}}>{children}</div></div>);}
 const AI_DISCLAIMER_PDF_TEXT="This is Goliathon's interpretation, not a legal or factual finding. Check it against your evidence and correct anything that is wrong before relying on it.";
@@ -1142,6 +1145,7 @@ function DownloadModal({dossier,onClose}){
     {label:"Decision-Maker Summary",desc:"One page for judge or ombudsman",icon:"⚖️",action:()=>downloadPdf("decisionsummary",dossier)},
       {label:"Case Overview",desc:"Summary and context",icon:"📋",action:()=>downloadPdf("overview",dossier)},
     {label:"Deadlines",desc:"Case set-up and deadlines, with checked status",icon:"⏰",action:()=>downloadPdf("deadlines",dossier)},
+    ...((dossier.issues?.items||[]).length?[{label:"Issues",desc:"Each question set out on its own, for a reviewer",icon:"🧩",action:()=>downloadPdf("issues",dossier)}]:[]),
     {label:"Timeline",desc:"Chronological events",icon:"📅",action:()=>downloadPdf("timeline",dossier)},
     {label:"Draft Chronology",desc:"AI draft to help you write your own account",icon:"📝",action:()=>downloadPdf("statement",dossier)},
     {label:"Evidence Library",desc:"All items with cover notes",icon:"🗂️",action:()=>downloadPdf("evidence",dossier)},
@@ -1419,6 +1423,124 @@ function AllegationsView({dossier,readOnly,onSave}){
       <AIDisclaimer/>
       <p style={{margin:"6px 0 0",fontSize:11,color:"#5a7a96"}}>Drafted {formatDate(al.generated_at)} from {al.evidence_count} items. Saved in this browser with the case.</p>
     </>}
+  </Panel>);
+}
+
+// ── ISSUES ────────────────────────────────────────────────────────────────────
+// A long case split into separate questions, each able to stand on its own,
+// so an independent reviewer can check each one (and each link between them)
+// instead of having to accept or reject the whole account at once.
+const ISSUE_STATUS=[["unsure","Not sure yet","#a0b4c8"],["open","Still open","#7e9e82"],["closed","Closed","#8aa4bc"],["out_of_time","Possibly out of time","#e5a373"]];
+const issueStatus=v=>ISSUE_STATUS.find(s=>s[0]===v)||ISSUE_STATUS[0];
+const ISSUE_FIELDS=[["what_happened","What happened"],["decided_by","Who decided or acted"],["evidence_in_hand","Evidence in hand"],["evidence_missing","What's missing"],["link","Evidence of a link to an earlier issue"],["remedy","Route to a remedy"],["time_limit","Time limit"],["notes","Your notes"]];
+const newIssueId=()=>(crypto.randomUUID?crypto.randomUUID():String(Date.now())+Math.random().toString(36).slice(2));
+
+async function generateIssues(dossier){
+  const prompt=`${buildExistingCaseContext(dossier)}
+
+${LADDER_RULES}
+
+Split this case into separate ISSUES: distinct questions that an independent reviewer could examine one at a time, each able to stand on its own. Do not join them into one continuous story, and do not assume a single cause behind them. Where events may be connected (for example, later treatment that may be linked to an earlier complaint or disclosure), say in "link" exactly what evidence of a connection exists, citing items, or say "No direct evidence of a link yet". A missing link is not a weakness in the person: it shows what to look for.
+
+Usually 3 to 8 issues, in time order. Keep every allegation at the level the evidence supports. Never state that anyone committed a crime.
+
+For "remedy", name the likely route for the legal system in the case set-up (for example a complaint, ombudsman, regulator, tribunal, appeal or court), or "Not clear yet". For "time_limit", say whether a time limit may apply and that it must be checked; never state a precise limit as certain. If one may have passed, say so gently and suggest checking with an adviser, and note that the issue may still matter as background to later ones.
+
+Use "status": "closed" only if the evidence shows the issue was concluded; "out_of_time" only where a time limit may have passed; "open" if it is clearly still live; otherwise "unsure".
+
+Return ONLY valid JSON, with no text before or after it:
+{"issues":[{"title":"short neutral label for the question, at most 10 words","period":"dates or years it covers","what_happened":"at most 60 words, facts from the evidence","decided_by":"the person or body who decided or acted, or Not clear from the evidence","evidence":["#012"],"evidence_in_hand":"at most 40 words","evidence_missing":"at most 40 words","link":"at most 50 words","remedy":"at most 30 words","time_limit":"at most 30 words","status":"unsure"}],"note":"one kind sentence on how this split can help"}`;
+  const parsed=extractJson(await callClaude([{role:"user",content:prompt}],"Suggested the separate issues in this case"));
+  if(!parsed||!Array.isArray(parsed.issues))throw new Error("The suggestion came back incomplete. Please try again.");
+  const statuses=ISSUE_STATUS.map(s=>s[0]);
+  return {items:parsed.issues.slice(0,10).map(x=>({id:newIssueId(),title:toDisplayText(x.title)||"Untitled issue",period:toDisplayText(x.period),what_happened:toDisplayText(x.what_happened),decided_by:toDisplayText(x.decided_by),evidence:Array.isArray(x.evidence)?x.evidence.map(String).slice(0,30):[],evidence_in_hand:toDisplayText(x.evidence_in_hand),evidence_missing:toDisplayText(x.evidence_missing),link:toDisplayText(x.link),remedy:toDisplayText(x.remedy),time_limit:toDisplayText(x.time_limit),status:statuses.includes(x.status)?x.status:"unsure",checked:false,notes:"",suggested:true})),note:toDisplayText(parsed.note),generated_at:new Date().toISOString(),evidence_count:(dossier.evidence||[]).length};
+}
+
+function issueAsText(x,i){
+  const lines=[`Issue ${i+1}: ${x.title}`+(x.period?` (${x.period})`:""),`Status: ${issueStatus(x.status)[1]}`+(x.checked?" - checked by the person":" - NOT YET CHECKED")];
+  if((x.evidence||[]).length)lines.push("Evidence items: "+x.evidence.join(", "));
+  ISSUE_FIELDS.forEach(([k,l])=>{if(x[k])lines.push(`${l}: ${x[k]}`);});
+  return lines.join("\n");
+}
+const ISSUES_PDF_NOTE="Each issue is set out separately so that it can be examined on its own. Issues marked NOT YET CHECKED were suggested by Goliathon and have not been checked by the person. Time limits must be confirmed with an adviser.";
+function issuesPdfItems(issues,onlyIndex){
+  const list=(issues?.items||[]);
+  if(!list.length)return [{type:"body",text:"No issues set out yet."}];
+  const pick=onlyIndex==null?list.map((x,i)=>[x,i]):[[list[onlyIndex],onlyIndex]];
+  return [{type:"body",text:ISSUES_PDF_NOTE},...pick.map(([x,i])=>({type:"body",text:issueAsText(x,i)}))];
+}
+
+function IssueEditor({issue,onSave,onCancel}){
+  const [d,setD]=useState({...issue,evidenceText:(issue.evidence||[]).join(", ")});
+  const set=(k,v)=>setD(p=>({...p,[k]:v}));
+  return(<div style={{background:"#001e3d",border:`1px solid ${YELLOW}60`,borderRadius:8,padding:"12px 14px",marginBottom:10}}>
+    <label style={fieldLabel}>Issue</label>
+    <input value={d.title} onChange={e=>set("title",e.target.value)} aria-label="Issue" style={{...smallInput,width:"100%",marginBottom:10}}/>
+    <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+      <div style={{flex:1,minWidth:160}}><label style={fieldLabel}>When</label><input value={d.period||""} onChange={e=>set("period",e.target.value)} aria-label="When" style={{...smallInput,width:"100%",marginBottom:10}}/></div>
+      <div style={{flex:1,minWidth:160}}><label style={fieldLabel}>Status</label><select value={d.status} onChange={e=>set("status",e.target.value)} aria-label="Status" style={{...smallInput,width:"100%",marginBottom:10}}>{ISSUE_STATUS.map(([v,l])=><option key={v} value={v}>{l}</option>)}</select></div>
+    </div>
+    <label style={fieldLabel}>Evidence items (for example #012, #045)</label>
+    <input value={d.evidenceText} onChange={e=>set("evidenceText",e.target.value)} aria-label="Evidence items" style={{...smallInput,width:"100%",marginBottom:10}}/>
+    {ISSUE_FIELDS.map(([k,l])=>(<div key={k}><label style={fieldLabel}>{l}</label><textarea value={d[k]||""} onChange={e=>set(k,e.target.value)} rows={2} aria-label={l} style={areaStyle}/></div>))}
+    <div style={{display:"flex",gap:8,justifyContent:"flex-end"}}>
+      <Btn small variant="subtle" onClick={onCancel}>Cancel</Btn>
+      <Btn small onClick={()=>{const {evidenceText,...rest}=d;onSave({...rest,title:rest.title.trim()||"Untitled issue",evidence:evidenceText.split(/[,\s]+/).map(s=>s.trim()).filter(Boolean)});}}>Save</Btn>
+    </div>
+  </div>);
+}
+
+function IssuesView({dossier,readOnly,onSave}){
+  const [busy,setBusy]=useState(false);
+  const [editing,setEditing]=useState(null); // issue id, or "new"
+  const iss=dossier.issues;
+  const items=iss?.items||[];
+  const stale=iss&&iss.evidence_count!==(dossier.evidence||[]).length;
+  const save=list=>onSave({...(iss||{}),items:list,evidence_count:iss?.evidence_count??(dossier.evidence||[]).length,generated_at:iss?.generated_at||null});
+  const suggest=async()=>{
+    const kept=items.filter(x=>x.checked||!x.suggested);
+    if(items.length&&!window.confirm(kept.length?`Suggest again? Issues you've checked or added yourself (${kept.length}) are kept. The others are replaced.`:"Suggest again? The current suggestions will be replaced."))return;
+    setBusy(true);
+    try{const g=await generateIssues(dossier);onSave({...g,items:[...kept,...g.items]});}
+    catch(e){alert("Couldn't suggest the issues just now. Please try again.\n\n"+e.message);}
+    setBusy(false);
+  };
+  const update=(id,patch)=>save(items.map(x=>x.id===id?{...x,...patch}:x));
+  const move=(i,dir)=>{const j=i+dir;if(j<0||j>=items.length)return;const l=[...items];[l[i],l[j]]=[l[j],l[i]];save(l);};
+  const remove=id=>{if(window.confirm("Remove this issue?"))save(items.filter(x=>x.id!==id));};
+  return(<Panel title="Issues" icon="🧩" action={!readOnly&&<div style={{display:"flex",gap:6}}>
+      <Btn small variant="ghost" disabled={busy||!(dossier.evidence||[]).length} onClick={suggest}>{busy?"Working…":items.length?"⟳ Suggest again":"Suggest issues"}</Btn>
+      {items.length>0&&<Btn small variant="ghost" onClick={()=>downloadPdf("issues",dossier)}>↓</Btn>}
+    </div>}>
+    <p style={{margin:"0 0 8px",fontSize:13,color:LIGHT,lineHeight:1.7}}>A long case is easier to understand, for you and for anyone reviewing it, when it's set out as separate questions. <strong>Each one can stand on its own</strong>, and a reviewer can check each link between them, rather than having to accept or reject everything at once.</p>
+    <p style={{margin:"0 0 14px",fontSize:12,color:"#a0b4c8",lineHeight:1.6}}>For each issue: what happened, who decided, what evidence you have and what's missing, any evidence of a link to an earlier issue, the route to a remedy, and any time limit. Time limits must be checked with an adviser.</p>
+    {!items.length&&!editing?<EmptyState text={readOnly?"No issues set out yet.":busy?"Reading the whole case…":"Goliathon can suggest how to split this case into separate issues. You stay in charge: check, correct, reorder or add your own."}/>:null}
+    {stale&&!readOnly&&items.some(x=>x.suggested)&&<p style={{margin:"0 0 10px",fontSize:12,color:YELLOW}}>Evidence has been added since these were suggested. Press Suggest again to update them (issues you've checked are kept).</p>}
+    {iss?.note&&items.length>0&&<p style={{margin:"0 0 12px",fontSize:13,color:LIGHT,lineHeight:1.7,fontStyle:"italic"}}>{iss.note}</p>}
+    {items.map((x,i)=>editing===x.id?<IssueEditor key={x.id} issue={x} onCancel={()=>setEditing(null)} onSave={v=>{update(x.id,v);setEditing(null);}}/>:(
+      <div key={x.id} style={{background:"#001e3d",border:`1px solid ${BORDER}`,borderLeft:`4px solid ${issueStatus(x.status)[2]}`,borderRadius:8,padding:"12px 14px",marginBottom:10}}>
+        <div style={{display:"flex",justifyContent:"space-between",gap:8,flexWrap:"wrap",marginBottom:6}}>
+          <div style={{fontSize:14,fontWeight:700,color:WHITE,lineHeight:1.5}}>{i+1}. {x.title}{x.period&&<span style={{fontWeight:400,color:"#a0b4c8",fontSize:12}}> · {x.period}</span>}</div>
+          <div style={{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap"}}>
+            <span style={{fontSize:11,color:issueStatus(x.status)[2],border:`1px solid ${issueStatus(x.status)[2]}80`,borderRadius:20,padding:"2px 8px"}}>{issueStatus(x.status)[1]}</span>
+            <span style={{fontSize:11,color:x.checked?"#7e9e82":YELLOW}}>{x.checked?"✓ Checked":"Not yet checked"}</span>
+          </div>
+        </div>
+        {(x.evidence||[]).length>0&&<div style={{fontSize:12,color:"#a0b4c8",marginBottom:6}}>Evidence: {x.evidence.join(", ")}</div>}
+        {ISSUE_FIELDS.filter(([k])=>x[k]).map(([k,l])=>(<p key={k} style={{margin:"0 0 6px",fontSize:12,color:k==="evidence_missing"||k==="time_limit"?"#e5c38a":LIGHT,lineHeight:1.6}}><strong style={{color:"#a0b4c8"}}>{l}: </strong><InlineText text={toDisplayText(x[k])}/></p>))}
+        {!readOnly&&<div style={{display:"flex",gap:6,flexWrap:"wrap",marginTop:8,alignItems:"center"}}>
+          <label style={{display:"flex",alignItems:"center",gap:6,fontSize:12,color:LIGHT,marginRight:"auto",cursor:"pointer"}}><input type="checkbox" checked={!!x.checked} onChange={e=>update(x.id,{checked:e.target.checked})}/>I've checked this against my documents</label>
+          <Btn small variant="ghost" onClick={()=>setEditing(x.id)}>✏ Edit</Btn>
+          <Btn small variant="ghost" onClick={()=>move(i,-1)} disabled={i===0} aria-label="Move up">↑</Btn>
+          <Btn small variant="ghost" onClick={()=>move(i,1)} disabled={i===items.length-1} aria-label="Move down">↓</Btn>
+          <CopyBtn text={issueAsText(x,i)}/>
+          <Btn small variant="ghost" onClick={()=>downloadPdf("issue:"+i,dossier)} aria-label="Download this issue as a PDF">PDF</Btn>
+          <Btn small variant="ghost" onClick={()=>remove(x.id)} aria-label="Remove this issue">✕</Btn>
+        </div>}
+      </div>))}
+    {editing==="new"&&<IssueEditor issue={{id:newIssueId(),title:"",status:"unsure",evidence:[],checked:true,suggested:false}} onCancel={()=>setEditing(null)} onSave={v=>{save([...items,v]);setEditing(null);}}/>}
+    {!readOnly&&editing!=="new"&&<div style={{marginTop:4}}><Btn small variant="subtle" onClick={()=>setEditing("new")}>+ Add an issue</Btn></div>}
+    {items.some(x=>x.suggested)&&<AIDisclaimer/>}
   </Panel>);
 }
 
@@ -1758,7 +1880,7 @@ At most 8 deadlines, most urgent first.`;
   </Panel>);
 }
 
-function CaseView({dossier,readOnly,chat,caseId,onRefreshOverview,refreshingOverview,onEditWitness,onEditTimeline,onEditEvidence,onMoveEvidence,onSaveAllegations,onSaveCaseSetup,onSaveDeadlines}){
+function CaseView({dossier,readOnly,chat,caseId,onRefreshOverview,refreshingOverview,onEditWitness,onEditTimeline,onEditEvidence,onMoveEvidence,onSaveAllegations,onSaveIssues,onSaveCaseSetup,onSaveDeadlines}){
   const [tab,setTab]=useState("summary");
   const tabsRef=useRef(null);
   // anchor: optional section id inside the tab (e.g. "sec-nextsteps"); the
@@ -1766,6 +1888,7 @@ function CaseView({dossier,readOnly,chat,caseId,onRefreshOverview,refreshingOver
   const go=(id,anchor)=>{setTab(id);setTimeout(()=>{const el=anchor&&document.getElementById(anchor);(el||tabsRef.current)?.scrollIntoView({behavior:"smooth",block:"start"});},0);};
   const tabs=[
     {id:"summary",label:"Summary"},
+    (!readOnly||dossier.issues?.items?.length)?{id:"issues",label:"Issues",count:dossier.issues?.items?.length}:null,
     (!readOnly||dossier.allegations)?{id:"allegations",label:"Allegations",count:dossier.allegations?.items?.length}:null,
     {id:"timeline",label:"Timeline",count:(dossier.timeline||[]).length},
     {id:"evidence",label:"Evidence",count:(dossier.evidence||[]).length},
@@ -1791,6 +1914,7 @@ function CaseView({dossier,readOnly,chat,caseId,onRefreshOverview,refreshingOver
     {active==="timeline"&&<TimelineView dossier={dossier} onEdit={readOnly?null:onEditTimeline}/>}
     {active==="evidence"&&<EvidenceView dossier={dossier} onEdit={readOnly?null:onEditEvidence} onMove={readOnly?null:onMoveEvidence}/>}
     {active==="statement"&&<>{!readOnly&&<ReviewMyAccount dossier={dossier}/>}<StatementView dossier={dossier} onEdit={readOnly?null:onEditWitness}/></>}
+    {active==="issues"&&<IssuesView dossier={dossier} readOnly={readOnly||!onSaveIssues} onSave={onSaveIssues}/>}
     {active==="allegations"&&<AllegationsView dossier={dossier} readOnly={readOnly||!onSaveAllegations} onSave={onSaveAllegations}/>}
     {active==="letters"&&!readOnly&&<><LetterCheck dossier={dossier}/><BriefBuilder dossier={dossier}/></>}
     {active==="letters"&&dossier.burden_of_proof_letter&&<Panel title="Burden of Proof Challenge Letter" icon="✉️" action={<Btn small variant="ghost" onClick={()=>downloadText("Challenge_Letter.txt",dossier.burden_of_proof_letter)}>↓</Btn>}><p style={{margin:"0 0 10px",fontSize:12,color:"#a0b4c8",lineHeight:1.6}}>This letter asks the claimant to prove their case before you are required to respond. Review, adapt if needed, then send by recorded post or email with read receipt.</p><p style={{margin:0,fontSize:13,lineHeight:1.8,color:LIGHT,whiteSpace:"pre-wrap",background:"#001830",padding:12,borderRadius:8,border:"1px solid #1e3a5f"}}>{dossier.burden_of_proof_letter}</p></Panel>}
@@ -2561,6 +2685,7 @@ function GoliathonMain({bootError}){
         onEditWitness={()=>setEditingWitness(true)} onEditTimeline={i=>setEditingTimeline(i)}
         onEditEvidence={ri=>setEditingEvidence(ri)} onMoveEvidence={handleMoveEvidence}
         onSaveAllegations={al=>updateDossier({...dossier,allegations:al})}
+        onSaveIssues={is=>updateDossier({...dossier,issues:is})}
         onSaveCaseSetup={cs=>updateDossier({...dossier,case_setup:cs})}
         onSaveDeadlines={dl=>updateDossier({...dossier,deadlines:dl})}
         caseId={activeId}

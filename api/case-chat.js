@@ -1,4 +1,5 @@
 import { serverDb } from '../lib/db.js';
+import { safeguardingRules, mentionsCrisis } from '../lib/safeguarding.js';
 import { ownerKeyFrom, accessFor } from '../lib/owner.js';
 import { originAllowed, resolveKey, describeAnthropicError } from '../lib/ai-key.js';
 
@@ -268,6 +269,9 @@ export default async function handler(req, res) {
   // Tell the client the user message's id right away, so it can attach it
   // to the message it already rendered optimistically.
   if (insertedUser) res.write(`data: ${JSON.stringify({ userMessageId: insertedUser.id })}\n\n`);
+  // Safeguarding backstop: if the person's own words suggest crisis, the page
+  // shows the support card straight away, before and whatever the AI replies.
+  if (mentionsCrisis(message)) res.write(`data: ${JSON.stringify({ support: 'crisis' })}\n\n`);
 
   const reader = anthropicResponse.body.getReader();
   const decoder = new TextDecoder();
@@ -426,5 +430,6 @@ RULES:
 - Apply the law and procedure of the legal system in the case set-up. Scotland and Northern Ireland have different law and courts from England and Wales; never apply one to another. If the legal system is not stated, say which one your answer assumes.
 - If a deadline, the person's liberty, their home, a child's safety or an injunction may be involved, say so plainly and suggest urgent help from a solicitor, law centre or advice service.
 - When an account is the person's own witness evidence, never add dates, conversations, recollections or anyone's intentions that the person has not given; keep their uncertainties as they are.
-- End every substantial answer with three short plain lines: "What is established:", "What is uncertain:" and "What to check yourself:". Skip them only for a brief reply to a simple question.`;
+- End every substantial answer with three short plain lines: "What is established:", "What is uncertain:" and "What to check yourself:". Skip them only for a brief reply to a simple question. Never add them to a reply about the person's wellbeing or safety.
+${safeguardingRules(caseData.case_setup?.country)}`;
 }

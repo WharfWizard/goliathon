@@ -6,6 +6,7 @@ import {logAiUse,setAiLogCase,getAiLog,setAiLogChecks,aiLogCsv} from "./lib/aiLo
 import { aiHeaders, notifyAiError } from "./lib/userKey";
 import { setOwnerKey, ownerHeaders, newOwnerKey } from "./lib/owner";
 import { loadStoredCases, storeCases, askToKeepStorage } from "./lib/caseStore";
+import { contactsFor, CHECKED_ON } from "../lib/support-contacts.js";
 import { createClient } from "@supabase/supabase-js";
 
 if (!document.getElementById("goliathon-fonts")) {
@@ -1072,7 +1073,7 @@ Always reply with ONLY valid JSON, no preamble, explanation or markdown:
 
 // Where to get help now. Kept short on purpose. Numbers checked against the
 // services' own websites before release; check again at each review.
-function SupportPanel({onClose}){
+function SupportPanel({country,onClose}){
   useEffect(()=>{const k=e=>{if(e.key==="Escape")onClose();};window.addEventListener("keydown",k);return()=>window.removeEventListener("keydown",k);},[onClose]);
   const row=(t,d)=>(<li style={{marginBottom:12}}><div style={{color:WHITE,fontWeight:700,fontSize:14}}>{t}</div><div style={{color:"#b8cadb",fontSize:13,lineHeight:1.6}}>{d}</div></li>);
   return(<div onClick={onClose} style={{position:"fixed",inset:0,background:"#000000cc",display:"flex",alignItems:"center",justifyContent:"center",zIndex:1000}}>
@@ -1080,11 +1081,11 @@ function SupportPanel({onClose}){
       <h3 id="support-title" style={{margin:"0 0 8px",fontFamily:"'Poppins', sans-serif",color:WHITE,fontSize:19}}>You don't have to do this alone</h3>
       <p style={{margin:"0 0 16px",color:"#b8cadb",fontSize:13,lineHeight:1.7}}>Dealing with an institution can be exhausting. If it's all feeling like too much, please reach out. Asking for help is a sign of strength.</p>
       <ul style={{listStyle:"none",padding:0,margin:0}}>
-        {row("If you or someone else is in danger now","Call 999.")}
-        {row("Samaritans, any time, day or night","Call 116 123, free. Or visit samaritans.org.")}
+        {contactsFor(country).map(c=><li key={c.name} style={{marginBottom:12}}><div style={{color:WHITE,fontWeight:700,fontSize:14}}>{c.name}</div><div style={{color:"#b8cadb",fontSize:13,lineHeight:1.6}}>{c.how}</div></li>)}
         {row("Free advice on debt, money, housing or the law","Citizens Advice: citizensadvice.org.uk")}
         {row("A court date or deadline in the next 14 days","Don't wait for Goliathon. Contact an adviser today and tell them the date first.")}
       </ul>
+      <p style={{margin:"0 0 12px",color:"#8aa4bc",fontSize:11,lineHeight:1.5}}>{country?`Shown for ${country}. `:"Your case set-up doesn't say where you are, so contacts for every part of the UK are shown. "}Numbers checked {CHECKED_ON}.</p>
       <div style={{marginTop:8}}><Btn onClick={onClose} fullWidth>Close</Btn></div>
     </div>
   </div>);
@@ -2589,7 +2590,7 @@ function GoliathonMain({bootError}){
     )}
 
     {showShare&&<ShareModal shareId={shareId} dossier={dossier} shared={!!activeCase?.shared} legacy={!!activeCase?.onlineLegacy} onChange={f=>{patchCase(activeCase.id,f);setSaveFailed(false);}} onClose={()=>setShowShare(false)}/>}
-    {showSupport&&<SupportPanel onClose={()=>setShowSupport(false)}/>}
+    {showSupport&&<SupportPanel country={dossier?.case_setup?.country} onClose={()=>setShowSupport(false)}/>}
     {!readOnly&&activeCase?.onlineLegacy&&!activeCase?.shared&&!notOwnerHere&&<div role="status" style={{position:"fixed",bottom:16,left:"50%",transform:"translateX(-50%)",background:"#002a57",border:`1px solid ${YELLOW}80`,color:LIGHT,borderRadius:10,padding:"12px 16px",maxWidth:600,width:"92%",fontSize:13,lineHeight:1.6,zIndex:890}}><b style={{color:WHITE}}>Your case is now kept on this device.</b> There's still an online copy of it from before. If you haven't shared this case with anyone, you can delete that copy. <button onClick={()=>setShowShare(true)} style={{marginLeft:6,background:"none",border:"none",color:YELLOW,textDecoration:"underline",cursor:"pointer",fontSize:13}}>Choose what to do</button></div>}
     {notOwnerHere&&<div role="alert" style={{position:"fixed",bottom:16,left:"50%",transform:"translateX(-50%)",background:"#3d1f00",border:"1px solid #c98a2e",color:"#ffe2b8",borderRadius:10,padding:"12px 16px",maxWidth:560,width:"92%",fontSize:13,lineHeight:1.6,zIndex:900}}><b>Changes on this device aren't being saved online.</b> This case was set up on another device, which holds its key. Your work here is kept in this browser. To carry on with the online copy, use the device you started on, or open the saved case file from that device here (Restore). <button onClick={()=>setNotOwnerHere(false)} style={{marginLeft:6,background:"none",border:"none",color:"#ffe2b8",textDecoration:"underline",cursor:"pointer",fontSize:13}}>Dismiss</button></div>}
     {showDownload&&dossier&&<DownloadModal dossier={dossier} onClose={()=>setShowDownload(false)}/>}

@@ -3,6 +3,7 @@ import { aiHeaders, notifyAiError } from "../lib/userKey";
 import FormattedText from "./FormattedText";
 import { logAiUse } from "../lib/aiLog";
 import { ownerHeaders } from "../lib/owner";
+import SupportCard from "./SupportCard";
 
 const NAVY = "#00274d", YELLOW = "#ffc72c", WHITE = "#ffffff", PANEL = "#002a57", BORDER = "#003a6e", LIGHT = "#e8eef4";
 
@@ -33,6 +34,7 @@ export default function CaseChat({ caseId, caseSetup, dossier, history, onHistor
   const [error, setError] = useState("");
   const loadingHistory = false;
   const [hoveredId, setHoveredId] = useState(null);
+  const [showSupport, setShowSupport] = useState(false);
   const bottomRef = useRef(null);
   const inputRef = useRef(null);
   const onHistoryRef = useRef(onHistory);
@@ -141,6 +143,7 @@ export default function CaseChat({ caseId, caseSetup, dossier, history, onHistor
               continue;
             }
 
+            if (parsed.support) setShowSupport(true);
             if (parsed.userMessageId) {
               setMessages((prev) => {
                 const next = [...prev];
@@ -264,6 +267,7 @@ export default function CaseChat({ caseId, caseSetup, dossier, history, onHistor
         )}
         <div ref={bottomRef} />
       </div>
+      {showSupport && <SupportCard country={caseSetup?.country} onClose={() => setShowSupport(false)} />}
       <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
         <textarea
           ref={inputRef}
